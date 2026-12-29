@@ -25,6 +25,8 @@ export type RpcMethod =
   | 'connections.remove'
   | 'connections.test'
   | 'secrets.status'
+  | 'secrets.cleanupPending'
+  | 'secrets.retryCleanup'
   | 'secrets.lock'
   | 'secrets.unlock'
   | 'secrets.setupPassword'
@@ -106,6 +108,7 @@ export interface SecretStatusResult {
   status: VaultUiStatus
   persistEnabled: boolean
   encrypted: boolean
+  cleanupPending?: boolean
 }
 
 export type RpcResults = {
@@ -118,6 +121,8 @@ export type RpcResults = {
   'connections.remove': { id: string }
   'connections.test': PlatformConnection
   'secrets.status': SecretStatusResult
+  'secrets.cleanupPending': boolean
+  'secrets.retryCleanup': { ok: true }
   'secrets.lock': { ok: true }
   'secrets.unlock': { ok: boolean }
   'secrets.setupPassword': { ok: true }

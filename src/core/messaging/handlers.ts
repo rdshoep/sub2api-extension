@@ -50,6 +50,11 @@ async function dispatch(kernel: ConsoleKernel, method: RpcMethod, p: Record<stri
     }
     case 'connections.test':
       return kernel.testConnection(p.id)
+    case 'secrets.cleanupPending':
+      return (await kernel.vault.pendingCleanupIds()).length > 0
+    case 'secrets.retryCleanup':
+      await kernel.retryCleanup()
+      return { ok: true }
     case 'secrets.status': {
       const conn = await kernel.connections.get(p.connectionId)
       if (!conn) return { status: 'missing', persistEnabled: false, encrypted: false }

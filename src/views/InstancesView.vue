@@ -6,13 +6,16 @@ import { useConnectionSync } from '@/core/messaging/connection-sync'
 import { rpc } from '@/core/messaging/client'
 import { normalizeBaseUrl } from '@/core/http/base-url'
 import { createWebextPermissions, requestExactOrigin } from '@/core/security/permissions'
-import type { PlatformConnection, VaultUiStatus } from '@/domain/models'
+import type { PlatformConnection } from '@/domain/models'
+import type { SecretStatusResult } from '@/core/messaging/protocol'
 import { t } from '@/i18n'
 import BusySpinner from '@/components/BusySpinner.vue'
 
 const emit = defineEmits<{ (e: 'updated'): void; (e: 'unlock'): void }>()
 const connections = ref<PlatformConnection[]>([])
-const vaultStatus = ref<Record<string, { status: VaultUiStatus; persistEnabled: boolean; encrypted: boolean }>>({})
+const vaultStatus = ref<Record<string, SecretStatusResult>>({})
+const cleanupPending = ref(false)
+const cleaning = ref(false)
 const reenter = reactive<Record<string, string>>({})
 const saving = reactive(new Set<string>())
 const permissions = createWebextPermissions()
@@ -34,13 +37,14 @@ const testingId = ref('')
 let generation = 0
 async function load() {
   const current = ++generation
-  const sites = await rpc('connections.list')
+  const [sites, pending] = await Promise.all([rpc('connections.list'), rpc('secrets.cleanupPending')])
   const statuses = await Promise.all(sites.map(async c => [
     c.id, await rpc('secrets.status', { connectionId: c.id }),
   ] as const))
   if (current !== generation) return
   connections.value = sites
   vaultStatus.value = Object.fromEntries(statuses)
+  cleanupPending.value = pending || statuses.some(([, status]) => status.cleanupPending)
 }
 
 useConnectionSync(() => { void load() })
@@ -76,6 +80,31 @@ async function add() {
   }
 }
 
+async function retryCleanup() {
+  if (cleaning.value) return
+  cleaning.value = true
+  try {
+    await rpc('secrets.retryCleanup')
+    await load()
+  } catch {
+    cleanupPending.value = true
+  } finally {
+    cleaning.value = false
+  }
+}
+
+async function credentialError(id: string, error: unknown) {
+  if ((error as { code?: string })?.code === 'CREDENTIAL_CLEANUP_PENDING') {
+    cardPassword[id] = ''
+    reenter[id] = ''
+    cleanupPending.value = true
+    await load()
+    emit('updated')
+    return
+  }
+  message.value = error instanceof Error ? error.message : t('refresh.failed')
+}
+
 async function setPassword(id: string) {
   const password = cardPassword[id]
   if (!password) {
@@ -88,7 +117,7 @@ async function setPassword(id: string) {
     await load()
     emit('updated')
   } catch (error) {
-    message.value = error instanceof Error ? error.message : 'Failed'
+    await credentialError(id, error)
   }
 }
 
@@ -100,7 +129,7 @@ async function clearPassword(id: string) {
     await load()
     emit('updated')
   } catch (error) {
-    message.value = error instanceof Error ? error.message : 'Failed'
+    await credentialError(id, error)
   }
 }
 
@@ -118,7 +147,9 @@ async function reenterSecret({ id, baseUrl }: PlatformConnection) {
     await load()
     emit('updated')
   } catch (error) {
-    message.value = (error as { code?: string })?.code === 'PERMISSION_DENIED'
+    const code = (error as { code?: string })?.code
+    if (code === 'CREDENTIAL_CLEANUP_PENDING') return await credentialError(id, error)
+    message.value = code === 'PERMISSION_DENIED'
       ? t('instances.permissionDenied') : t('refresh.failed')
   } finally {
     saving.delete(id)
@@ -126,9 +157,13 @@ async function reenterSecret({ id, baseUrl }: PlatformConnection) {
 }
 
 async function remove(id: string) {
-  await rpc('connections.remove', { id })
-  await load()
-  emit('updated')
+  try {
+    await rpc('connections.remove', { id })
+    await load()
+    emit('updated')
+  } catch (error) {
+    await credentialError(id, error)
+  }
 }
 
 async function test(id: string) {
@@ -153,6 +188,12 @@ defineExpose({ load })
 
 <template>
   <div class="space-y-3">
+    <div v-if="cleanupPending" class="card space-y-2 text-xs" role="alert" data-testid="cleanup-warning">
+      <p class="text-red-500">{{ t('instances.cleanupPending') }}</p>
+      <button class="btn btn-secondary" type="button" data-testid="retry-cleanup" :disabled="cleaning" @click="retryCleanup">
+        {{ t('instances.retryCleanup') }}
+      </button>
+    </div>
     <PortablePanel :connections="connections" :statuses="vaultStatus" @updated="imported" />
     <div class="card space-y-2" data-testid="add-instance">
       <div class="text-sm font-medium">{{ t('instances.add') }}</div>
@@ -199,9 +240,11 @@ defineExpose({ load })
         {{ t('portable.imported') }} · {{ t('portable.usage', { ...c.importedUsage, cost: c.importedUsage.actualCost }) }}
       </div>
       <div>{{ t('instances.version', { version: c.version || '—' }) }} · {{ c.readOnly ? t('instances.readOnlyOn') : t('instances.writesOn') }}</div>
-      <div data-testid="vault-status">{{ t('instances.vault', { status: vaultStatus[c.id]?.status || 'missing' }) }}</div>
+      <div data-testid="vault-status">
+        {{ vaultStatus[c.id]?.cleanupPending ? t('instances.cleanupStatus') : t('instances.vault', { status: vaultStatus[c.id]?.status || 'missing' }) }}
+      </div>
       <div>{{ t('instances.capabilities') }} {{ Object.entries(c.capabilities).map(([k, v]) => `${k}:${v}`).join(' · ') || '—' }}</div>
-      <div v-if="vaultStatus[c.id]?.status === 'missing'" class="flex gap-2">
+      <div v-if="vaultStatus[c.id]?.status === 'missing' && !vaultStatus[c.id]?.cleanupPending" class="flex gap-2">
         <input
           :value="reenter[c.id]"
           class="field"
@@ -217,7 +260,7 @@ defineExpose({ load })
       <div v-if="vaultStatus[c.id]?.status === 'locked'" class="flex gap-2">
         <button class="btn btn-primary" type="button" data-testid="card-unlock" @click="emit('unlock')">{{ t('instances.unlockVault') }}</button>
       </div>
-      <div v-if="vaultStatus[c.id]?.status === 'available' && !vaultStatus[c.id]?.encrypted" class="flex gap-2">
+      <div v-if="vaultStatus[c.id]?.status === 'available' && !vaultStatus[c.id]?.encrypted && !vaultStatus[c.id]?.cleanupPending" class="flex gap-2">
         <input
           :value="cardPassword[c.id]"
           class="field"

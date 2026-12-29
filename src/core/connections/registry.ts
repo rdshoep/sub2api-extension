@@ -6,6 +6,14 @@ import { isUsage, previewMerge, validateSnapshot } from '@/domain/portable'
 
 export const CONNECTIONS_KEY = 'connections:v1'
 const REVISION = /^[a-f0-9]{8}-(?:[a-f0-9]{4}-){3}[a-f0-9]{12}$/
+const CONNECTION_ID = /^[a-zA-Z0-9-]{1,96}$/
+
+export function credentialOwner(ref: unknown): string | undefined {
+  if (typeof ref !== 'string') return
+  const parts = ref.split(':')
+  if (parts[0] !== 'conn' || !CONNECTION_ID.test(parts[1] ?? '')) return
+  if (parts.length === 2 || (parts.length === 3 && REVISION.test(parts[2]))) return parts[1]
+}
 
 export function credentialRef(id: string, revision: string) {
   if (!REVISION.test(revision)) throw new Error('Invalid credential revision')
@@ -26,7 +34,7 @@ function decode(value: unknown): PlatformConnection | undefined {
   if (!value || typeof value !== 'object') return
   const row = value as PlatformConnection
   const revision = typeof row.revision === 'string' && REVISION.test(row.revision) ? row.revision : undefined
-  if (typeof row.id !== 'string' || !/^[a-zA-Z0-9-]{1,96}$/.test(row.id)
+  if (typeof row.id !== 'string' || !CONNECTION_ID.test(row.id)
     || (row.authRef !== 'conn:' + row.id && (!revision || row.authRef !== credentialRef(row.id, revision)))
     || typeof row.name !== 'string' || typeof row.baseUrl !== 'string'
     || (row.authMode !== 'admin-api-key' && row.authMode !== 'jwt')

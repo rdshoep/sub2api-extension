@@ -65,6 +65,9 @@ const test = base.extend<{ extension: Extension }>({
       const baseUrl = 'chrome-extension://' + id + '/'
       const worker = context.serviceWorkers().find(w => w.url().startsWith(baseUrl))
         ?? await context.waitForEvent('serviceworker', w => w.url().startsWith(baseUrl))
+      await expect.poll(() => worker.evaluate(() =>
+        typeof browser !== 'undefined' && Boolean(browser.runtime?.id && browser.permissions?.contains),
+      )).toBe(true)
       await worker.evaluate(() => {
         Object.defineProperty(browser.permissions, 'contains', {
           value: async ({ origins }: { origins: string[] }) => {
@@ -152,6 +155,92 @@ for (const view of ['popup', 'options'] as const) {
   })
 }
 
+async function stopWorker(page: Page, worker: Worker) {
+  const session = await page.context().newCDPSession(page)
+  let versionId = ''
+  const stopped = new Promise<void>(resolve => {
+    session.on('ServiceWorker.workerVersionUpdated', ({ versions }) => {
+      for (const version of versions) {
+        if (version.scriptURL !== worker.url()) continue
+        versionId = version.versionId
+        if (version.runningStatus === 'stopped') resolve()
+      }
+    })
+  })
+  await session.send('ServiceWorker.enable')
+  await expect.poll(() => versionId).not.toBe('')
+  await session.send('ServiceWorker.stopWorker', { versionId })
+  await stopped
+  await session.detach()
+}
+
+async function failPlaintextRemoval({ page, worker, origin, open }: Extension, persistent: boolean) {
+  await open('options')
+  await worker.evaluate(() => {
+    Object.defineProperty(browser.permissions, 'request', { value: async () => true })
+  })
+  const site = await data(page, 'connections.add', {
+    name: 'Local synthetic site', baseUrl: origin, authMode: 'jwt', secret: 'synthetic-only', persistSecrets: true,
+  })
+  const oldKey = 'vault:plain:' + site.authRef
+  await worker.evaluate(({ oldKey, persistent }) => {
+    const area = browser.storage.local
+    const remove = area.remove.bind(area)
+    let failed = false
+    Object.defineProperty(area, 'remove', {
+      value: (name: string) => {
+        if (name === oldKey && (persistent || !failed)) {
+          failed = true
+          return Promise.reject(new Error('synthetic-private-storage-error'))
+        }
+        return remove(name)
+      },
+    })
+  }, { oldKey, persistent })
+  const change = await rpc(page, 'secrets.setPassword', { connectionId: site.id, password: 'synthetic-passphrase' })
+  expect(change).toMatchObject({ ok: false, error: { code: 'CREDENTIAL_CLEANUP_PENDING' } })
+  await expect(page.getByTestId('cleanup-warning')).toContainText(/明文|plaintext/)
+  await expect(page.getByTestId('vault-status')).toContainText(/清理未完成|Cleanup incomplete/)
+  await expect(page.getByTestId('clear-password')).toHaveCount(0)
+  await expect(page.locator('body')).not.toContainText('synthetic-private-storage-error')
+  expect(await data(page, 'secrets.status', { connectionId: site.id })).toMatchObject({ cleanupPending: true, encrypted: false })
+  return site
+}
+
+async function siteKeys(page: Page, id: string) {
+  return page.evaluate(async id => {
+    const keys = await Promise.all([browser.storage.local, browser.storage.session].map(area =>
+      (area as unknown as { getKeys(): Promise<string[]> }).getKeys()))
+    return keys.flat().filter(key => key.includes(id))
+  }, id)
+}
+
+test('an incomplete password change warns until manual cleanup retires the old plaintext', async ({ extension }) => {
+  const { page } = extension
+  const site = await failPlaintextRemoval(extension, false)
+  const oldKey = 'vault:plain:' + site.authRef
+  expect(await siteKeys(page, site.id)).toContain(oldKey)
+  await page.getByTestId('retry-cleanup').click()
+  await expect(page.getByTestId('cleanup-warning')).toHaveCount(0)
+  await expect(page.getByTestId('clear-password')).toBeVisible()
+  expect(await data(page, 'secrets.status', { connectionId: site.id })).toMatchObject({ encrypted: true })
+  expect(await siteKeys(page, site.id)).not.toContain(oldKey)
+})
+
+test('a deleted site retains a cleanup warning until a restarted worker removes its plaintext', async ({ extension }) => {
+  const { page, worker } = extension
+  const site = await failPlaintextRemoval(extension, true)
+  await page.getByTestId('delete-connection').click()
+  await expect(page.getByTestId('connection-card')).toHaveCount(0)
+  await expect(page.getByTestId('cleanup-warning')).toBeVisible()
+  expect(await data(page, 'connections.list')).toEqual([])
+  expect(await siteKeys(page, site.id)).toContain('vault:plain:' + site.authRef)
+  await stopWorker(page, worker)
+  expect(await data(page, 'connections.list')).toEqual([])
+  await expect.poll(() => siteKeys(page, site.id)).toEqual([])
+  await expect(page.getByTestId('cleanup-warning')).toHaveCount(0)
+})
+
 test('a failed publication retains the old account across a real service worker restart', async ({ extension }) => {
   const { page, worker, origin } = extension
   const { id } = await importSite(extension, 'options')
@@ -171,21 +260,7 @@ test('a failed publication retains the old account across a real service worker 
   expect(await rpc(page, 'secrets.put', {
     connectionId: id, secret: 'synthetic-second', hostPermissionOrigin: origin + '/',
   })).toMatchObject({ ok: false, error: { message: 'Synthetic registry failure' } })
-  const session = await page.context().newCDPSession(page)
-  let versionId = ''
-  const stopped = new Promise<void>(resolve => {
-    session.on('ServiceWorker.workerVersionUpdated', ({ versions }) => {
-      for (const version of versions) {
-        if (version.scriptURL !== worker.url()) continue
-        versionId = version.versionId
-        if (version.runningStatus === 'stopped') resolve()
-      }
-    })
-  })
-  await session.send('ServiceWorker.enable')
-  await expect.poll(() => versionId).not.toBe('')
-  await session.send('ServiceWorker.stopWorker', { versionId })
-  await stopped
+  await stopWorker(page, worker)
   expect(await data(page, 'connections.list')).toEqual([active])
   expect(await data(page, 'secrets.status', { connectionId: id })).toMatchObject({ status: 'available' })
   expect(await data(page, 'accounts.list', { connectionId: id, cacheOnly: true })).toEqual(cached)

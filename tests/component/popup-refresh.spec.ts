@@ -34,6 +34,36 @@ afterEach(() => {
 })
 
 describe('popup refresh ordering', () => {
+  it('shows an incomplete password change and retries cleanup without asking for the password again', async () => {
+    const { kernel, local } = createTestKernel()
+    const added = await kernel.addConnection({ name: 'Alpha', baseUrl: ALPHA_ORIGIN, authMode: 'jwt', secret: 'synthetic' })
+    const remove = local.remove.bind(local)
+    let fail = true
+    vi.spyOn(local, 'remove').mockImplementation(async key => {
+      if (fail && key === 'vault:plain:' + added.authRef) {
+        fail = false
+        throw new Error('synthetic-storage-details')
+      }
+      return remove(key)
+    })
+    setRpcTransport(req => handleRpc(kernel, req))
+    const view = mount(InstancesView)
+    await refresh(view.vm)
+    await view.get('[data-testid="set-password-input"]').setValue('synthetic-passphrase')
+    await view.get('[data-testid="set-password"]').trigger('click')
+    await vi.waitFor(() => expect(view.find('[data-testid="retry-cleanup"]').exists()).toBe(true))
+    expect(view.get('[data-testid="cleanup-warning"]').text()).toMatch(/明文|plaintext/)
+    expect(view.text()).not.toContain('synthetic')
+    expect(view.find('[data-testid="clear-password"]').exists()).toBe(false)
+    expect(view.find('[data-testid="set-password-input"]').exists()).toBe(false)
+    await view.get('[data-testid="retry-cleanup"]').trigger('click')
+    await flushPromises()
+    expect(view.find('[data-testid="cleanup-warning"]').exists()).toBe(false)
+    expect(view.find('[data-testid="clear-password"]').exists()).toBe(true)
+    expect(await local.get('vault:plain:' + added.authRef)).toBeUndefined()
+    view.unmount()
+  })
+
   it('ignores late account responses, persists alert limits and sorts urgent windows', async () => {
     const ui = useUiStore()
     ui.setConnection('alpha')

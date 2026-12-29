@@ -4,7 +4,7 @@ import { HttpClientError } from '@/core/http/client'
 import { normalizeBaseUrl } from '@/core/http/base-url'
 import { AuditLog } from '@/core/security/audit'
 import { requestExactOrigin, type PermissionsApi } from '@/core/security/permissions'
-import { SecretVault } from '@/core/security/secret-vault'
+import { cleanupPendingError, SecretVault } from '@/core/security/secret-vault'
 import { assertWritesAllowed, buildConfirmation, withDoubleSubmitGuard } from '@/core/security/write-guard'
 import type { KeyValueStorage } from '@/core/security/storage'
 import { validAccounts, validErrors, validOverview, validUsers } from '@/core/query-cache/validate'
@@ -55,7 +55,7 @@ export class ConsoleKernel {
     this.adapter = new Sub2ApiAdapter(this.http)
     this.permissions = deps.permissions
     this.recovery = this.connections.inspect().then(({ sites, ignored, unsupported }) => {
-      if (!ignored && !unsupported) return this.vault.removeInactive(new Map(sites.map(s => [s.id, s.authRef])))
+      if (!ignored && !unsupported) return this.vault.recover(new Map(sites.map(s => [s.id, s.authRef])))
     }).catch(() => {})
   }
 
@@ -436,26 +436,47 @@ export class ConsoleKernel {
   async removeConnection(id: string) {
     return withDoubleSubmitGuard('credentials:' + id, async () => {
       const site = await this.requireConnection(id)
-      await this.connections.remove(id)
-      await this.vault.remove(site.authRef)
-      await this.invalidateConnection(site)
+      await this.changeCredentials(site, [], async () => {
+        await this.connections.remove(id)
+        return undefined
+      })
     })
   }
 
-  private async replaceCredentials(site: PlatformConnection, secret: string, persist: boolean, locked: boolean) {
+  async retryCleanup() {
     await this.recovery
+    const ids = await this.vault.pendingCleanupIds()
+    const results = await Promise.allSettled(ids.map(id => withDoubleSubmitGuard('credentials:' + id, async () => {
+      const { sites, ignored, unsupported } = await this.connections.inspect()
+      if (ignored || unsupported) throw cleanupPendingError()
+      await this.vault.finishCleanup(id, sites.find(site => site.id === id)?.authRef)
+    })))
+    if (results.some(r => r.status === 'rejected')) throw cleanupPendingError()
+  }
+
+  private async changeCredentials<T extends PlatformConnection | undefined>(
+    site: PlatformConnection, staged: string[], publish: () => Promise<T>,
+  ): Promise<T> {
+    await this.recovery
+    await this.vault.prepareCleanup(site.id, [site.authRef, ...staged])
+    let active: string | undefined = site.authRef
+    try {
+      const updated = await publish()
+      active = updated?.authRef
+      await this.invalidateConnection(site)
+      return updated
+    } finally {
+      await this.vault.finishCleanup(site.id, active)
+    }
+  }
+
+  private async replaceCredentials(site: PlatformConnection, secret: string, persist: boolean, locked: boolean) {
     const revision = globalThis.crypto.randomUUID()
     const staged = credentialRef(site.id, revision)
-    let updated: PlatformConnection
-    try {
+    return this.changeCredentials(site, [staged], async () => {
       await this.vault.put(staged, secret, persist, locked)
-      updated = await this.connections.activateCredentials(site, revision, persist, locked)
-    } catch (error) {
-      await this.vault.remove(staged).catch(() => {})
-      throw error
-    }
-    await Promise.all([this.vault.remove(site.authRef).catch(() => {}), this.invalidateConnection(site)])
-    return updated
+      return this.connections.activateCredentials(site, revision, persist, locked)
+    })
   }
 
   async putSecret(connectionId: string, secret: string, hostPermissionOrigin: string): Promise<{ status: 'available' }> {
@@ -466,6 +487,7 @@ export class ConsoleKernel {
         throw Object.assign(new Error('Site access was not granted'), { code: 'PERMISSION_DENIED' })
       }
       const ui = await this.vault.getUiStatus(connection.authRef)
+      if (ui.cleanupPending) throw cleanupPendingError()
       const lockSecrets = Boolean(connection.lockSecrets) || ui.encrypted
       if (lockSecrets && !await this.vault.hasDek()) {
         throw Object.assign(new Error('Credentials are locked'), { code: 'VAULT_LOCKED' })

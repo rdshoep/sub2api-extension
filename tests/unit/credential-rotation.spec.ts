@@ -3,6 +3,7 @@ import { ConsoleKernel } from '@/core/kernel'
 import { CONNECTIONS_KEY, credentialRef } from '@/core/connections/registry'
 import { handleRpc } from '@/core/messaging/handlers'
 import { createWebextPermissions, requestExactOrigin } from '@/core/security/permissions'
+import { CLEANUP_PREFIX } from '@/core/security/secret-vault'
 import { memoryStorage } from '@/core/security/storage'
 import { createTestKernel } from '../helpers/kernel'
 import { ALPHA_ORIGIN, BETA_ORIGIN } from '../mocks/fixtures'
@@ -10,6 +11,170 @@ import { ALPHA_ORIGIN, BETA_ORIGIN } from '../mocks/fixtures'
 const site = { name: 'Alpha', baseUrl: ALPHA_ORIGIN, authMode: 'jwt' as const, secret: 'synthetic-alpha' }
 const origin = ALPHA_ORIGIN + '/'
 const replacement = 'synthetic-beta'
+
+async function cleanupFixture(failures = 1) {
+  const { kernel, local, session } = createTestKernel()
+  const primary = await kernel.addConnection(site)
+  const other = await kernel.addConnection({ ...site, baseUrl: BETA_ORIGIN, secret: replacement })
+  const key = CLEANUP_PREFIX + primary.id
+  const oldPlain = 'vault:plain:' + primary.authRef
+  const remove = local.remove.bind(local)
+  const fault = vi.spyOn(local, 'remove').mockImplementation(async name => {
+    if (name === oldPlain && failures-- > 0) throw new Error('synthetic-private-storage-error')
+    return remove(name)
+  })
+  const protect = () => handleRpc(kernel, {
+    id: 'protect', method: 'secrets.setPassword', payload: { connectionId: primary.id, password: 'synthetic-passphrase' },
+  })
+  const restart = () => new ConsoleKernel({ local, session, permissions: kernel.permissions, http: kernel.http })
+  const remainingKeys = async () => [...await local.keys!(), ...await session.keys!()].filter(k => k.includes(primary.id))
+  return { kernel, session, local, primary, other, key, oldPlain, fault, protect, restart, remainingKeys }
+}
+
+const pending = { ok: false, error: { code: 'CREDENTIAL_CLEANUP_PENDING' } }
+
+describe('credential cleanup after publication', () => {
+  it('treats a resolved removal that leaves plaintext behind as incomplete', async () => {
+    const { kernel, local, primary, oldPlain, protect, fault } = await cleanupFixture(0)
+    fault.mockRestore()
+    const remove = local.remove.bind(local)
+    const noOp = vi.spyOn(local, 'remove').mockImplementation(async key => {
+      if (key !== oldPlain) await remove(key)
+    })
+    expect(await protect()).toMatchObject(pending)
+    expect(await local.get(oldPlain)).toBe(site.secret)
+    expect(await kernel.vault.pendingCleanupIds()).toEqual([primary.id])
+    noOp.mockRestore()
+    await kernel.retryCleanup()
+    expect(await local.get(oldPlain)).toBeUndefined()
+  })
+
+  it('records both references before publication and protects the original on an interrupted switch', async () => {
+    const { kernel, primary, local, restart, key } = await cleanupFixture(0)
+    const staged = credentialRef(primary.id, crypto.randomUUID())
+    await kernel.vault.prepareCleanup(primary.id, [primary.authRef, staged])
+    await kernel.vault.put(staged, replacement, true)
+    const recovered = restart()
+    await vi.waitFor(async () => expect(await local.get(key)).toBeUndefined())
+    expect(await recovered.vault.revealForRequest(staged)).toBeNull()
+    expect(await recovered.vault.revealForRequest(primary.authRef)).toBe(site.secret)
+  })
+
+  it('retains the current reference when deleting an ordinary site fails and reclaims it on retry', async () => {
+    const { kernel, primary, local, key, remainingKeys } = await cleanupFixture()
+    await expect(kernel.removeConnection(primary.id)).rejects.toMatchObject(pending.error)
+    expect(await kernel.connections.get(primary.id)).toBeUndefined()
+    expect(await local.get(key)).toEqual([primary.authRef])
+    await kernel.retryCleanup()
+    expect(await remainingKeys()).toEqual([])
+  })
+
+  it('reports an incomplete password change, then retires every version on immediate deletion before restart', async () => {
+    const { kernel, local, primary, other, key, oldPlain, protect, restart, remainingKeys } = await cleanupFixture()
+    const result = await protect()
+    expect(result).toMatchObject(pending)
+    expect(JSON.stringify(result)).not.toMatch(/synthetic-|conn:/)
+    const active = (await kernel.connections.get(primary.id))!
+    expect(active.lockSecrets).toBe(true)
+    expect(active.authRef).not.toBe(primary.authRef)
+    expect(await local.get(key)).toEqual([primary.authRef, active.authRef])
+    expect(await local.get(oldPlain)).toBe(site.secret)
+    expect(await handleRpc(kernel, {
+      id: 'status', method: 'secrets.status', payload: { connectionId: primary.id },
+    })).toMatchObject({ ok: true, data: { encrypted: false, cleanupPending: true } })
+    expect(await handleRpc(kernel, { id: 'delete', method: 'connections.remove', payload: { id: primary.id } }))
+      .toMatchObject({ ok: true })
+    expect(await remainingKeys()).toEqual([])
+    const recovered = restart()
+    expect(await recovered.connections.list()).toEqual([other])
+    expect(await recovered.vault.revealForRequest(other.authRef)).toBe(replacement)
+    expect(await remainingKeys()).toEqual([])
+  })
+
+  it('retains a cleanup record after deletion fails and finishes on startup with an empty registry', async () => {
+    const { kernel, local, primary, other, key, oldPlain, fault, protect, restart, remainingKeys } = await cleanupFixture(Infinity)
+    await kernel.removeConnection(other.id)
+    await kernel.vault.put('conn:unrelated', 'synthetic-unknown', true)
+    expect(await protect()).toMatchObject(pending)
+    expect(await handleRpc(kernel, { id: 'delete', method: 'connections.remove', payload: { id: primary.id } }))
+      .toMatchObject(pending)
+    expect(await kernel.connections.list()).toEqual([])
+    expect(await local.get(key)).toContain(primary.authRef)
+    expect(await local.get(oldPlain)).toBe(site.secret)
+    await expect(kernel.retryCleanup()).rejects.toMatchObject(pending.error)
+    fault.mockRestore()
+    const recovered = restart()
+    await vi.waitFor(async () => expect(await remainingKeys()).toEqual([]))
+    expect(await recovered.vault.revealForRequest('conn:unrelated')).toBe('synthetic-unknown')
+    expect(await recovered.vault.pendingCleanupIds()).toEqual([])
+  })
+
+  it.each(['manual', 'restart'])('completes %s cleanup without deleting the active encrypted version', async mode => {
+    const { kernel, primary, other, protect, restart, local, oldPlain } = await cleanupFixture()
+    expect(await protect()).toMatchObject(pending)
+    const active = (await kernel.connections.get(primary.id))!
+    const recovered = mode === 'manual' ? kernel : restart()
+    if (mode === 'manual') {
+      expect(await handleRpc(kernel, { id: 'retry', method: 'secrets.retryCleanup' })).toMatchObject({ ok: true })
+    }
+    await vi.waitFor(async () => expect(await recovered.vault.pendingCleanupIds()).toEqual([]))
+    expect(await local.get(oldPlain)).toBeUndefined()
+    expect(await recovered.connections.get(primary.id)).toEqual(active)
+    await recovered.vault.lock()
+    expect(await recovered.vault.getUiStatus(active.authRef)).toEqual({ status: 'locked', persistEnabled: true, encrypted: true })
+    expect(await recovered.vault.unlock('synthetic-passphrase')).toBe(true)
+    expect(await recovered.vault.revealForRequest(active.authRef)).toBe(site.secret)
+    expect(await recovered.vault.revealForRequest(other.authRef)).toBe(replacement)
+  })
+
+  it('does not publish or delete the current credentials when recording cleanup fails', async () => {
+    const { kernel, local, primary, key, protect, oldPlain } = await cleanupFixture(0)
+    const set = local.set.bind(local)
+    vi.spyOn(local, 'set').mockImplementation(async (name, value) => {
+      if (name === key) throw new Error('Storage full')
+      await set(name, value)
+    })
+    expect(await protect()).toMatchObject({ ok: false })
+    await expect(kernel.removeConnection(primary.id)).rejects.toThrow('Storage full')
+    expect(await kernel.connections.get(primary.id)).toEqual(primary)
+    expect(await local.get(oldPlain)).toBe(site.secret)
+    expect(await kernel.vault.revealForRequest(primary.authRef)).toBe(site.secret)
+  })
+
+  it('rolls back a failed publication and keeps a failed stage removal retryable', async () => {
+    const { kernel, local, session, primary, key, restart } = await cleanupFixture(0)
+    const set = local.set.bind(local)
+    const save = vi.spyOn(local, 'set').mockImplementation(async (name, value) => {
+      if (name === CONNECTIONS_KEY) throw new Error('Registry unavailable')
+      await set(name, value)
+    })
+    const remove = vi.spyOn(session, 'remove').mockRejectedValueOnce(new Error('Session busy'))
+    await expect(kernel.putSecret(primary.id, replacement, origin)).rejects.toMatchObject(pending.error)
+    expect(await kernel.connections.get(primary.id)).toEqual(primary)
+    const refs = await local.get(key) as string[]
+    expect(refs).toHaveLength(2)
+    expect(await kernel.vault.revealForRequest(refs[1])).toBe(replacement)
+    save.mockRestore()
+    remove.mockRestore()
+    const recovered = restart()
+    await vi.waitFor(async () => expect(await local.get(key)).toBeUndefined())
+    expect(await recovered.vault.revealForRequest(refs[1])).toBeNull()
+    expect(await recovered.vault.revealForRequest(primary.authRef)).toBe(site.secret)
+  })
+
+  it('never treats a malformed or cross-site cleanup record as authority to delete credentials', async () => {
+    const { kernel, local, primary, other, key, restart } = await cleanupFixture(0)
+    const forged = [primary.authRef, other.authRef, 'conn:unrelated']
+    await local.set(key, forged)
+    await kernel.vault.put('conn:unrelated', 'synthetic-unknown', true)
+    const recovered = restart()
+    await expect(recovered.retryCleanup()).rejects.toMatchObject(pending.error)
+    expect(await local.get(key)).toEqual(forged)
+    expect(await recovered.vault.revealForRequest(primary.authRef)).toBe(site.secret)
+    expect(await recovered.vault.revealForRequest(other.authRef)).toBe(replacement)
+    expect(await recovered.vault.revealForRequest('conn:unrelated')).toBe('synthetic-unknown')
+  })
+})
 
 describe('exact host access on re-entry', () => {
   it('fails closed when the permissions API is missing', async () => {
