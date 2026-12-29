@@ -70,7 +70,7 @@ async function dispatch(kernel: ConsoleKernel, method: RpcMethod, p: Record<stri
       await kernel.clearConnectionPassword(p.connectionId, p.password)
       return { ok: true }
     case 'secrets.put':
-      return kernel.putSecret(p.connectionId, p.secret)
+      return kernel.putSecret(p.connectionId, p.secret, p.hostPermissionOrigin)
     case 'overview.get':
       return kernel.getOverview(p.connectionId, p.range, p.cacheOnly)
     case 'accounts.list':

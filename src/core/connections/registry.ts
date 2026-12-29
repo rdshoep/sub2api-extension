@@ -5,6 +5,12 @@ import { redactSecrets } from '@/core/security/redact'
 import { isUsage, previewMerge, validateSnapshot } from '@/domain/portable'
 
 export const CONNECTIONS_KEY = 'connections:v1'
+const REVISION = /^[a-f0-9]{8}-(?:[a-f0-9]{4}-){3}[a-f0-9]{12}$/
+
+export function credentialRef(id: string, revision: string) {
+  if (!REVISION.test(revision)) throw new Error('Invalid credential revision')
+  return `conn:${id}:${revision}`
+}
 
 export interface AddConnectionInput {
   name: string
@@ -19,7 +25,9 @@ export interface AddConnectionInput {
 function decode(value: unknown): PlatformConnection | undefined {
   if (!value || typeof value !== 'object') return
   const row = value as PlatformConnection
-  if (typeof row.id !== 'string' || !/^[a-zA-Z0-9-]{1,96}$/.test(row.id) || row.authRef !== 'conn:' + row.id
+  const revision = typeof row.revision === 'string' && REVISION.test(row.revision) ? row.revision : undefined
+  if (typeof row.id !== 'string' || !/^[a-zA-Z0-9-]{1,96}$/.test(row.id)
+    || (row.authRef !== 'conn:' + row.id && (!revision || row.authRef !== credentialRef(row.id, revision)))
     || typeof row.name !== 'string' || typeof row.baseUrl !== 'string'
     || (row.authMode !== 'admin-api-key' && row.authMode !== 'jwt')
     || ('schemaVersion' in row && row.schemaVersion !== 1)) return
@@ -44,7 +52,7 @@ function decode(value: unknown): PlatformConnection | undefined {
     createdAt: typeof row.createdAt === 'string' ? row.createdAt : '',
     lastCheckedAt: typeof row.lastCheckedAt === 'string' ? row.lastCheckedAt : undefined,
     version: typeof row.version === 'string' ? redactSecrets(row.version) : undefined,
-    revision: typeof row.revision === 'string' && /^[a-f0-9-]{36}$/.test(row.revision) ? row.revision : undefined,
+    revision,
     importedUsage: isUsage(row.importedUsage) ? row.importedUsage : undefined,
   }
 }
@@ -119,7 +127,8 @@ export class ConnectionRegistry {
   importSnapshot(input: unknown) {
     const snapshot = validateSnapshot(input)
     return this.mutate(rows => {
-      const { added, skipped } = previewMerge(snapshot, validRows(rows))
+      const { added, skipped, overLimit } = previewMerge(snapshot, validRows(rows))
+      if (overLimit) throw Object.assign(new Error('Too many sites'), { code: 'SITE_LIMIT' })
       for (const site of added) {
         const connection = createConnection({
           name: site.origin, baseUrl: site.origin, authMode: site.authMode, persistSecrets: false,
@@ -132,12 +141,24 @@ export class ConnectionRegistry {
   }
 
   update(id: string, patch: Partial<PlatformConnection>, expected?: PlatformConnection): Promise<PlatformConnection> {
+    return this.commit(id, patch, expected)
+  }
+
+  activateCredentials(expected: PlatformConnection, revision: string, persistSecrets: boolean, lockSecrets: boolean) {
+    return this.commit(expected.id, { persistSecrets, lockSecrets }, expected, revision)
+  }
+
+  private commit(id: string, patch: Partial<PlatformConnection>, expected?: PlatformConnection, revision?: string) {
     return this.mutate(rows => {
       const index = rows.findIndex(row => decode(row)?.id === id)
       const current = decode(rows[index])
       if (!current) throw new Error('Connection not found')
-      if (expected && expected.revision !== current.revision) throw new Error('Connection changed')
-      const next = { ...current, ...patch, id, authRef: current.authRef }
+      if (expected && (expected.revision !== current.revision || expected.authRef !== current.authRef
+        || expected.baseUrl !== current.baseUrl || expected.authMode !== current.authMode)) throw new Error('Connection changed')
+      const next = {
+        ...current, ...patch, id, revision: revision ?? current.revision,
+        authRef: revision ? credentialRef(id, revision) : current.authRef,
+      }
       if (next.baseUrl !== current.baseUrl || next.authMode !== current.authMode) {
         throw new Error('Add a new connection to change the API target')
       }

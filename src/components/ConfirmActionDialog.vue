@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, ref } from 'vue'
+import { computed, ref, watch } from 'vue'
 import { t } from '@/i18n'
 
 const props = defineProps<{
@@ -20,14 +20,14 @@ const emit = defineEmits<{
 }>()
 
 const reason = ref('')
-const submitting = ref(false)
-const canSubmit = computed(() => reason.value.trim().length > 0 && !props.readOnly && !submitting.value)
+watch(() => props.open, open => {
+  if (!open) reason.value = ''
+})
+const canSubmit = computed(() => reason.value.trim().length > 0 && !props.readOnly && !props.confirmDisabled)
 
 function submit() {
   if (!canSubmit.value) return
-  submitting.value = true
   emit('confirm', reason.value.trim())
-  submitting.value = false
 }
 </script>
 
@@ -43,10 +43,10 @@ function submit() {
       <p v-if="readOnly" class="text-xs text-red-500" data-testid="readonly-hint">{{ t('confirm.readonly') }}</p>
       <label class="block text-xs">
         {{ t('confirm.reason') }}
-        <input v-model="reason" class="field mt-1" data-testid="reason-input" :disabled="readOnly" />
+        <input v-model="reason" class="field mt-1" data-testid="reason-input" :disabled="readOnly || confirmDisabled" />
       </label>
       <div class="flex justify-end gap-2">
-        <button class="btn btn-secondary" type="button" @click="emit('cancel')">{{ t('confirm.cancel') }}</button>
+        <button class="btn btn-secondary" type="button" :disabled="confirmDisabled" @click="emit('cancel')">{{ t('confirm.cancel') }}</button>
         <button class="btn btn-primary" type="button" data-testid="confirm-submit" :disabled="!canSubmit" @click="submit">{{ t('confirm.submit') }}</button>
       </div>
     </div>

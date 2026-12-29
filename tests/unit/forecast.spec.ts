@@ -57,6 +57,26 @@ describe('quota projections', () => {
     }
   })
 
+  it.each(['stale', 'unknown'] as const)('preserves newer alerts when a delayed %s sample arrives', state => {
+    const recent = account({ ...windowAt(8, now - 10_000), state: 'critical', previous: { at: now - hour, remaining: 50 } })
+    const delayed = account({ ...windowAt(70, now - 20 * 60_000), state })
+    const [kept] = sample([delayed], [recent])
+    expect(kept.quotaWindows).toEqual(recent.quotaWindows)
+    expect(accountRisk(kept, 15, now).alert).toBe(true)
+    expect(accountRisk(kept, 15, now + hour).alert).toBe(false)
+    const [replenished] = sample([account(windowAt(90))], [kept])
+    expect(accountRisk(replenished, 15, now)).toMatchObject({ alert: false, remaining: 90, windows: [{ rate: null }] })
+  })
+
+  it('rejects history across a full five-hour period even when reset times are missing', () => {
+    const latest = { ...windowAt(), resetAt: null }
+    const previous = { ...windowAt(60, now - 6 * hour), resetAt: null }
+    const [a] = sample([account(latest)], [account(previous)])
+    expect(a.quotaWindows[0].previous).toBeUndefined()
+    expect(forecast({ ...latest, previous: { at: now - 5 * hour, remaining: 60 } }, 15, now))
+      .toMatchObject({ rate: null, seconds: null })
+  })
+
   it.each(['unknown', 'unlimited', 'stale'] as const)('does not flag %s data', state => {
     expect(forecast({ ...windowAt(1), state }, 15, now)).toMatchObject({ remaining: null, alert: false, rate: null })
   })

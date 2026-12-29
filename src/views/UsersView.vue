@@ -28,6 +28,7 @@ const platform = ref('anthropic')
 const windowName = ref<'daily' | 'weekly' | 'monthly'>('daily')
 const loadError = ref('')
 const loading = ref(false)
+const submitting = ref(false)
 const failures = ref<PartialFailure[]>([])
 const latest = useLatestLoad()
 const detail = useLatestLoad()
@@ -106,28 +107,39 @@ function openUser(user: NormalizedUser) {
 
 async function confirm(reason: string) {
   const target = selected.value
-  if (!target || target.connectionId !== ui.connectionId) return
-  if (dialog.value === 'balance') {
-    await rpc('users.adjustBalance', {
-      connectionId: target.connectionId,
-      userId: target.id,
-      operation: operation.value,
-      amount: amount.value,
-      reason,
-    })
-  } else if (dialog.value === 'quota') {
-    await rpc('users.resetQuota', {
-      connectionId: target.connectionId,
-      userId: target.id,
-      platform: platform.value,
-      window: windowName.value,
-      reason,
-    })
+  if (submitting.value || !dialog.value || !target || target.connectionId !== ui.connectionId || writesBlocked.value) return
+  submitting.value = true
+  loadError.value = ''
+  try {
+    if (dialog.value === 'balance') {
+      await rpc('users.adjustBalance', {
+        connectionId: target.connectionId,
+        userId: target.id,
+        operation: operation.value,
+        amount: amount.value,
+        reason,
+      })
+    } else if (dialog.value === 'quota') {
+      await rpc('users.resetQuota', {
+        connectionId: target.connectionId,
+        userId: target.id,
+        platform: platform.value,
+        window: windowName.value,
+        reason,
+      })
+    }
+    if (selected.value !== target) return
+    dialog.value = null
+    await openUser(target)
+    await load()
+  } catch {
+    if (selected.value === target) {
+      dialog.value = null
+      loadError.value = t('users.writeFailed')
+    }
+  } finally {
+    submitting.value = false
   }
-  if (selected.value !== target) return
-  dialog.value = null
-  await openUser(target)
-  await load()
 }
 
 onMounted(load)
@@ -140,6 +152,9 @@ watch(() => ui.connectionId, () => {
 }, { flush: 'sync' })
 watch(search, () => {
   latest.cancel()
+  users.value = []
+  failures.value = []
+  loadError.value = ''
   loading.value = false
   clearSelection()
 })
@@ -223,6 +238,7 @@ defineExpose({ load })
       :before="dialog === 'balance' ? { balance: selected?.balance } : quotas"
       :after-expected="dialog === 'balance' ? { operation, amount } : { platform, window: windowName }"
       :read-only="readOnly || writesBlocked"
+      :confirm-disabled="submitting"
       @cancel="dialog = null"
       @confirm="confirm"
     />

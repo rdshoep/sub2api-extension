@@ -32,6 +32,40 @@ describe('portable snapshots', () => {
     }
   })
 
+  it.each(['=', '+', '-', '@'])('rejects formula prefix %s in every CSV column and before export', prefix => {
+    const [header, row] = encodeSnapshot(snapshot, 'csv').split('\r\n')
+    const cells = row.split(',')
+    for (let i = 0; i < cells.length; i++) {
+      const unsafe = cells.map((cell, index) => index === i ? prefix + '1' : cell)
+      expect(() => decodeSnapshot(header + '\r\n' + unsafe.join(','))).toThrow()
+    }
+    expect(() => encodeSnapshot({ ...snapshot, sites: [{ ...site, origin: prefix + '1' }] }, 'csv')).toThrow()
+  })
+
+  it('accepts exactly 512 KiB and 1000 rows and rejects a single extra byte or row', () => {
+    const json = encodeSnapshot(snapshot, 'json').padEnd(MAX_IMPORT_BYTES)
+    expect(decodeSnapshot(json)).toEqual(snapshot)
+    expect(() => decodeSnapshot(json + ' ')).toThrow()
+    const [header, row] = encodeSnapshot(snapshot, 'csv').split('\r\n')
+    const csv = header + ('\n' + row).repeat(1000)
+    expect(decodeSnapshot(csv).sites).toHaveLength(1000)
+    expect(() => decodeSnapshot(csv + '\n' + row)).toThrow()
+  })
+
+  it('enforces the combined limit in both preview and the serialized registry merge after deduplication', async () => {
+    const { kernel } = createTestKernel()
+    const saved = await kernel.connections.add({ name: 'Keep', baseUrl: ALPHA_ORIGIN, authMode: 'jwt' })
+    const sites = Array.from({ length: 1000 }, (_, i) => ({ ...site, origin: `https://site-${i}.test` }))
+    const candidate = { version: 1 as const, sites }
+    expect(previewMerge(candidate, [saved]).overLimit).toBe(true)
+    await expect(kernel.connections.importSnapshot(candidate)).rejects.toMatchObject({ code: 'SITE_LIMIT' })
+    expect(await kernel.connections.list()).toEqual([saved])
+    sites[0] = site
+    expect(previewMerge(candidate, [saved]).overLimit).toBe(false)
+    expect(await kernel.connections.importSnapshot(candidate)).toEqual({ added: 999, skipped: 1 })
+    expect((await kernel.exportSnapshot()).sites).toHaveLength(1000)
+  })
+
   it('omits names, paths, persisted secrets, raw user records and identifiers at the export boundary', async () => {
     const { kernel } = createTestKernel()
     const added = await kernel.addConnection({
@@ -55,7 +89,7 @@ describe('portable snapshots', () => {
     const { kernel } = createTestKernel()
     const original = await kernel.connections.add({ name: 'keep me', baseUrl: BETA_ORIGIN, authMode: 'admin-api-key', readOnly: false })
     const candidate = { ...snapshot, sites: [...snapshot.sites, site] }
-    expect(previewMerge(candidate, [original])).toEqual({ added: [site], skipped: 2 })
+    expect(previewMerge(candidate, [original])).toEqual({ added: [site], skipped: 2, overLimit: false })
     const fetch = vi.spyOn(kernel.http, 'request')
     const permission = vi.spyOn(kernel.permissions, 'request')
     const [first, second] = await Promise.all([kernel.connections.importSnapshot(candidate), kernel.connections.importSnapshot(candidate)])

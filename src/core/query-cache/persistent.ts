@@ -14,8 +14,15 @@ function storageKey(scope: string) {
   return PREFIX + (scope.startsWith('overview:') ? scope.split(':', 4).join(':') : scope)
 }
 
+function legacyKey(key: string) {
+  return /^query-cache:(?:accounts|errors):[\w-]+$/.test(key)
+    || /^query-cache:users:[\w-]+:/.test(key)
+    || /^query-cache:overview:[\w,-]*:(?:today|24h|7d):\d{4}-\d{2}-\d{2}$/.test(key)
+}
+
 export class PersistentCache {
   private pending = Promise.resolve()
+  private readonly latest = new Map<string, symbol>()
 
   constructor(private readonly storage: KeyValueStorage) {}
 
@@ -33,10 +40,37 @@ export class PersistentCache {
     return this.pending
   }
 
-  set<T>(key: string, data: T, now = Date.now()): Promise<void> {
+  removeLegacy(): Promise<void> {
+    return this.mutate(async () => {
+      for (const key of await this.storage.keys?.() ?? []) {
+        if (!legacyKey(key)) continue
+        const entry = await this.storage.get(key)
+        if (entry && typeof entry === 'object' && Object.keys(entry).length === 2
+          && 'data' in entry && 'fetchedAt' in entry && typeof entry.fetchedAt === 'string') {
+          await this.storage.remove(key)
+        }
+      }
+    })
+  }
+
+  async refresh<T>(key: string, load: () => Promise<T>): Promise<T> {
+    const slot = storageKey(key)
+    const generation = Symbol()
+    this.latest.set(slot, generation)
+    try {
+      const data = await load()
+      await this.set(key, data, Date.now(), generation)
+      return data
+    } finally {
+      if (this.latest.get(slot) === generation) this.latest.delete(slot)
+    }
+  }
+
+  set<T>(key: string, data: T, now = Date.now(), generation?: symbol): Promise<void> {
     return this.mutate(async () => {
       const slot = storageKey(key)
       const existing = await this.storage.get(slot)
+      if (generation && this.latest.get(slot) !== generation) return
       if (existing && typeof existing === 'object' && 'version' in existing && existing.version !== 2) return
       const stored: Stored<T> = { version: 2, scope: key, fetchedAt: new Date(now).toISOString(), data }
       await this.storage.set(slot, stored)
@@ -44,6 +78,9 @@ export class PersistentCache {
   }
 
   invalidate(prefix = ''): Promise<void> {
+    for (const slot of this.latest.keys()) {
+      if (slot.startsWith(PREFIX + prefix)) this.latest.delete(slot)
+    }
     return this.mutate(async () => {
       const keys = this.storage.keys ? await this.storage.keys() : Object.keys(await this.storage.getAll())
       for (const key of keys) {

@@ -1,7 +1,7 @@
 <script setup lang="ts">
 import { computed, ref, watch } from 'vue'
 import { rpc } from '@/core/messaging/client'
-import { decodeSnapshot, encodeSnapshot, MAX_IMPORT_BYTES, previewMerge, type PortableSnapshot } from '@/domain/portable'
+import { decodeSnapshot, encodeSnapshot, MAX_IMPORT_BYTES, MAX_SITES, previewMerge, type PortableSnapshot } from '@/domain/portable'
 import type { PlatformConnection, VaultUiStatus } from '@/domain/models'
 import { t } from '@/i18n'
 
@@ -75,7 +75,7 @@ function select(event: Event) {
 }
 
 function confirm() {
-  if (!candidate.value || !preview.value?.added.length) return
+  if (!candidate.value || !preview.value?.added.length || preview.value.overLimit) return
   const { added, skipped } = preview.value
   return action(async () => {
     const merged = await rpc('portable.import', { snapshot: { version: 1, sites: added } })
@@ -120,6 +120,7 @@ function confirm() {
       </label>
       <div v-if="preview" class="space-y-2" data-testid="snapshot-preview">
         <p class="font-medium">{{ t('portable.preview', { added: preview.added.length, skipped: preview.skipped }) }}</p>
+        <p v-if="preview.overLimit" class="text-red-500" role="alert">{{ t('portable.limit', { count: MAX_SITES }) }}</p>
         <ul class="max-h-40 space-y-1 overflow-y-auto break-words">
           <li v-for="site in preview.added" :key="site.origin">
             {{ site.origin }} · {{ site.authMode }}
@@ -127,7 +128,7 @@ function confirm() {
           </li>
         </ul>
         <div class="flex gap-2">
-          <button class="btn btn-primary py-1 text-xs" type="button" data-testid="confirm-import" :disabled="busy || !preview.added.length" @click="confirm">{{ t('portable.import') }}</button>
+          <button class="btn btn-primary py-1 text-xs" type="button" data-testid="confirm-import" :disabled="busy || preview.overLimit || !preview.added.length" @click="confirm">{{ t('portable.import') }}</button>
           <button class="btn btn-secondary py-1 text-xs" type="button" :disabled="busy" @click="candidate = null">{{ t('portable.cancel') }}</button>
         </div>
       </div>

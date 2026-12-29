@@ -34,9 +34,12 @@ describe('reload persistence', () => {
     const status = await kernel2.vault.getUiStatus(added.authRef)
     expect(status.status).toBe('missing')
     expect(await kernel2.vault.revealForRequest(added.authRef)).toBeNull()
-    await kernel2.putSecret(added.id, 'session-only-secret')
-    expect(await kernel2.vault.getUiStatus(added.authRef)).toMatchObject({ status: 'available' })
-    const put = await kernel2.putSecret(added.id, 'session-only-secret')
+    await kernel2.putSecret(added.id, 'session-only-secret', added.origin + '/')
+    const active = (await kernel2.connections.get(added.id))!
+    expect(active.authRef).not.toBe(added.authRef)
+    expect(await kernel2.vault.getUiStatus(added.authRef)).toMatchObject({ status: 'missing' })
+    expect(await kernel2.vault.getUiStatus(active.authRef)).toMatchObject({ status: 'available' })
+    const put = await kernel2.putSecret(added.id, 'session-only-secret', added.origin + '/')
     expect(JSON.stringify(put)).not.toContain('session-only-secret')
   })
 
@@ -76,13 +79,17 @@ describe('reload persistence', () => {
       readOnly: true,
     })
     await kernel.setConnectionPassword(added.id, 'correct-horse')
-    expect((await kernel.connections.get(added.id))?.lockSecrets).toBe(true)
+    const locked = (await kernel.connections.get(added.id))!
+    expect(locked.lockSecrets).toBe(true)
+    expect(await kernel.vault.revealForRequest(added.authRef)).toBeNull()
     await kernel.vault.lock()
-    expect(await kernel.vault.getUiStatus(added.authRef)).toMatchObject({ status: 'locked', encrypted: true })
+    expect(await kernel.vault.getUiStatus(locked.authRef)).toMatchObject({ status: 'locked', encrypted: true })
     await kernel.clearConnectionPassword(added.id, 'correct-horse')
-    expect((await kernel.connections.get(added.id))?.lockSecrets).toBe(false)
+    const unlocked = (await kernel.connections.get(added.id))!
+    expect(unlocked.lockSecrets).toBe(false)
+    expect(await kernel.vault.getUiStatus(locked.authRef)).toMatchObject({ status: 'missing' })
     await kernel.vault.lock()
-    expect(await kernel.vault.getUiStatus(added.authRef)).toMatchObject({ status: 'available', encrypted: false })
-    expect(await kernel.vault.revealForRequest(added.authRef)).toBe('remembered-secret')
+    expect(await kernel.vault.getUiStatus(unlocked.authRef)).toMatchObject({ status: 'available', encrypted: false })
+    expect(await kernel.vault.revealForRequest(unlocked.authRef)).toBe('remembered-secret')
   })
 })

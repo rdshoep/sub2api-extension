@@ -76,9 +76,28 @@ export class SecretVault {
   }
 
   async remove(ref: string): Promise<void> {
-    await this.session.remove(`${SESSION_PLAIN_PREFIX}${ref}`)
-    await this.local.remove(`${LOCAL_PLAIN_PREFIX}${ref}`)
-    await this.local.remove(`${LOCAL_BLOB_PREFIX}${ref}`)
+    await Promise.all([
+      this.session.remove(`${SESSION_PLAIN_PREFIX}${ref}`),
+      this.local.remove(`${LOCAL_PLAIN_PREFIX}${ref}`),
+      this.local.remove(`${LOCAL_BLOB_PREFIX}${ref}`),
+    ])
+  }
+
+  // A worker can stop between staging, publishing the registry row and retiring the old ref.
+  async removeInactive(active: ReadonlyMap<string, string>): Promise<void> {
+    if (!active.size) return
+    for (const [area, prefixes] of [
+      [this.session, [SESSION_PLAIN_PREFIX]],
+      [this.local, [LOCAL_PLAIN_PREFIX, LOCAL_BLOB_PREFIX]],
+    ] as const) {
+      for (const key of await area.keys?.() ?? []) {
+        const prefix = prefixes.find(p => key.startsWith(p))
+        if (!prefix) continue
+        const ref = key.slice(prefix.length)
+        const match = /^conn:([a-zA-Z0-9-]+)(?::[a-f0-9-]{36})?$/.exec(ref)
+        if (match && active.has(match[1]) && active.get(match[1]) !== ref) await area.remove(key)
+      }
+    }
   }
 
   async getUiStatus(ref: string): Promise<VaultUiView> {

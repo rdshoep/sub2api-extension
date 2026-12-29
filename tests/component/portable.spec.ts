@@ -31,6 +31,20 @@ async function setup() {
 }
 
 describe('offline panel', () => {
+  it('blocks an import that would take the registry over the combined site limit', async () => {
+    const { view, kernel, select } = await setup()
+    const sites = Array.from({ length: 1000 }, (_, index) => ({
+      ...snapshot.sites[0], origin: 'https://site-' + index + '.test',
+    }))
+    await select(encodeSnapshot({ version: 1, sites }, 'csv'))
+    expect(view.get('[role="alert"]').text()).toContain('1000')
+    const confirm = view.get('[data-testid="confirm-import"]')
+    expect(confirm.attributes('disabled')).toBeDefined()
+    await confirm.trigger('click')
+    expect(await kernel.connections.list()).toHaveLength(1)
+    view.unmount()
+  })
+
   it('previews a CSV and requires confirmation before adding a site', async () => {
     const { view, get, kernel, select } = await setup()
     await view.get('[data-testid="diagnose"]').trigger('click')

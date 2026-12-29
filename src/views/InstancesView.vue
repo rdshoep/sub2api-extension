@@ -4,6 +4,8 @@ import PortablePanel from '@/components/PortablePanel.vue'
 import ConnectionHealthBadge from '@/components/ConnectionHealthBadge.vue'
 import { useConnectionSync } from '@/core/messaging/connection-sync'
 import { rpc } from '@/core/messaging/client'
+import { normalizeBaseUrl } from '@/core/http/base-url'
+import { createWebextPermissions, requestExactOrigin } from '@/core/security/permissions'
 import type { PlatformConnection, VaultUiStatus } from '@/domain/models'
 import { t } from '@/i18n'
 import BusySpinner from '@/components/BusySpinner.vue'
@@ -12,6 +14,8 @@ const emit = defineEmits<{ (e: 'updated'): void; (e: 'unlock'): void }>()
 const connections = ref<PlatformConnection[]>([])
 const vaultStatus = ref<Record<string, { status: VaultUiStatus; persistEnabled: boolean; encrypted: boolean }>>({})
 const reenter = reactive<Record<string, string>>({})
+const saving = reactive(new Set<string>())
+const permissions = createWebextPermissions()
 const cardPassword = reactive<Record<string, string>>({})
 const persistPassword = ref('')
 const form = reactive({
@@ -100,16 +104,24 @@ async function clearPassword(id: string) {
   }
 }
 
-async function reenterSecret(id: string) {
+async function reenterSecret({ id, baseUrl }: PlatformConnection) {
   const secret = reenter[id]
-  if (!secret) return
+  if (!secret || saving.has(id)) return
+  saving.add(id)
+  message.value = ''
   try {
-    await rpc('secrets.put', { connectionId: id, secret })
+    const hostPermissionOrigin = normalizeBaseUrl(baseUrl).hostPermissionOrigin
+    // Chrome requires the request in the click handler, before any RPC or storage read.
+    await requestExactOrigin(permissions, hostPermissionOrigin)
+    await rpc('secrets.put', { connectionId: id, hostPermissionOrigin, secret })
     reenter[id] = ''
     await load()
     emit('updated')
-  } catch {
-    message.value = t('refresh.failed')
+  } catch (error) {
+    message.value = (error as { code?: string })?.code === 'PERMISSION_DENIED'
+      ? t('instances.permissionDenied') : t('refresh.failed')
+  } finally {
+    saving.delete(id)
   }
 }
 
@@ -195,11 +207,12 @@ defineExpose({ load })
           class="field"
           type="password"
           data-testid="reenter-secret"
+          :disabled="saving.has(c.id)"
           autocomplete="off"
           :placeholder="t('instances.reenter')"
           @input="reenter[c.id] = ($event.target as HTMLInputElement).value"
         />
-        <button class="btn btn-primary" type="button" data-testid="reenter-submit" @click="reenterSecret(c.id)">{{ t('instances.saveSecret') }}</button>
+        <button class="btn btn-primary" type="button" data-testid="reenter-submit" :disabled="saving.has(c.id)" @click="reenterSecret(c)">{{ t('instances.saveSecret') }}</button>
       </div>
       <div v-if="vaultStatus[c.id]?.status === 'locked'" class="flex gap-2">
         <button class="btn btn-primary" type="button" data-testid="card-unlock" @click="emit('unlock')">{{ t('instances.unlockVault') }}</button>

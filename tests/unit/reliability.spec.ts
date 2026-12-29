@@ -78,7 +78,7 @@ describe('connection lifecycle', () => {
     await Promise.all([kernel.testConnection(site.id), kernel.testConnection(site.id)])
     expect(probe).toHaveBeenCalledTimes(1)
     const [first, second] = await Promise.allSettled([
-      kernel.putSecret(site.id, 'synthetic-replacement'), kernel.putSecret(site.id, 'synthetic-conflict'),
+      kernel.putSecret(site.id, 'synthetic-replacement', site.origin + '/'), kernel.putSecret(site.id, 'synthetic-conflict', site.origin + '/'),
     ])
     expect(first.status).toBe('fulfilled')
     expect(second).toMatchObject({ status: 'rejected', reason: { code: 'IN_FLIGHT' } })
@@ -208,10 +208,14 @@ describe('synchronization and privacy', () => {
     })
     const older = kernel.listAccounts(site.id)
     await ready
-    await kernel.putSecret(site.id, 'synthetic-next')
+    await kernel.putSecret(site.id, 'synthetic-next', site.origin + '/')
     const fresh = await kernel.listAccounts(site.id)
     release()
-    await older.catch(() => {})
+    expect(await older).toMatchObject({ items: [], failures: [{ connectionId: site.id }] })
+    expect(await kernel.persist.get(`accounts:${site.id}:initial:`)).toBeUndefined()
+    const current = (await kernel.connections.get(site.id))!
+    expect(current.revision).toBeDefined()
+    expect(await kernel.persist.get(`accounts:${site.id}:${current.revision}:`)).toEqual(fresh.items)
     expect(fresh.items).toHaveLength(2)
     expect((await kernel.listAccounts(site.id, {}, true)).items).toEqual(fresh.items)
   })

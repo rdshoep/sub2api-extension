@@ -1,4 +1,4 @@
-import { ConnectionRegistry, type AddConnectionInput } from '@/core/connections/registry'
+import { ConnectionRegistry, credentialRef, type AddConnectionInput } from '@/core/connections/registry'
 import { TypedHttpClient, type AuthSecret } from '@/core/http/client'
 import { HttpClientError } from '@/core/http/client'
 import { normalizeBaseUrl } from '@/core/http/base-url'
@@ -44,6 +44,7 @@ export class ConsoleKernel {
   readonly adapter: Sub2ApiAdapter
   readonly permissions: PermissionsApi
   readonly http: TypedHttpClient
+  private readonly recovery: Promise<void>
 
   constructor(deps: KernelDeps) {
     this.connections = new ConnectionRegistry(deps.local)
@@ -53,6 +54,9 @@ export class ConsoleKernel {
     this.http = deps.http ?? new TypedHttpClient()
     this.adapter = new Sub2ApiAdapter(this.http)
     this.permissions = deps.permissions
+    this.recovery = this.connections.inspect().then(({ sites, ignored, unsupported }) => {
+      if (!ignored && !unsupported) return this.vault.removeInactive(new Map(sites.map(s => [s.id, s.authRef])))
+    }).catch(() => {})
   }
 
   private timezone(): string {
@@ -154,16 +158,18 @@ export class ConsoleKernel {
         if (hit === undefined) throw new Error('No cache')
         return hit
       }
-      return this.cache.share(key, async current => {
-        const ctx = await this.ctx(site, signal)
-        const fresh = await loader(ctx, await read())
-        if (!validate(fresh, id)) throw new Error('Invalid site data')
-        const latest = await this.connections.get(id)
-        if (signal.aborted || !current() || !latest || latest.revision !== site.revision) {
-          throw new Error('Refresh superseded')
+      return this.cache.share(key, current => {
+        const load = async () => {
+          const ctx = await this.ctx(site, signal)
+          const fresh = await loader(ctx, await read())
+          if (!validate(fresh, id)) throw new Error('Invalid site data')
+          const latest = await this.connections.get(id)
+          if (signal.aborted || !current() || !latest || latest.revision !== site.revision) {
+            throw new Error('Refresh superseded')
+          }
+          return fresh
         }
-        if (persist) await this.persist.set(key, fresh)
-        return fresh
+        return persist ? this.persist.refresh(key, load) : load()
       })
     })
     if (cacheOnly && !pack.some(result => result.ok)) {
@@ -267,21 +273,21 @@ export class ConsoleKernel {
     amount: number
     reason: string
   }) {
-    const connection = await this.requireConnection(input.connectionId)
-    assertWritesAllowed(connection, 'users.balance.write')
-    const ctx = await this.ctx(connection)
-    const before = await this.adapter.getUser(ctx, input.userId)
-    buildConfirmation({
-      action: 'user.balance.adjust',
-      connectionId: connection.id,
-      connectionName: connection.name,
-      targetType: 'user',
-      targetId: input.userId,
-      targetLabel: before.email || before.username,
-      reason: input.reason,
-      before,
-    })
-    return withDoubleSubmitGuard(`balance:${connection.id}:${input.userId}`, async () => {
+    return withDoubleSubmitGuard(`balance:${input.connectionId}:${input.userId}`, async () => {
+      const connection = await this.requireConnection(input.connectionId)
+      assertWritesAllowed(connection, 'users.balance.write')
+      const ctx = await this.ctx(connection)
+      const before = await this.adapter.getUser(ctx, input.userId)
+      buildConfirmation({
+        action: 'user.balance.adjust',
+        connectionId: connection.id,
+        connectionName: connection.name,
+        targetType: 'user',
+        targetId: input.userId,
+        targetLabel: before.email || before.username,
+        reason: input.reason,
+        before,
+      })
       try {
         const written = await this.adapter.adjustUserBalance(ctx, {
           userId: input.userId,
@@ -326,22 +332,22 @@ export class ConsoleKernel {
     window: 'daily' | 'weekly' | 'monthly'
     reason: string
   }) {
-    const connection = await this.requireConnection(input.connectionId)
-    assertWritesAllowed(connection, 'users.quota.reset')
-    const ctx = await this.ctx(connection)
-    const before = await this.adapter.getUserPlatformQuotas(ctx, input.userId)
-    const user = await this.adapter.getUser(ctx, input.userId)
-    buildConfirmation({
-      action: 'user.quota.reset',
-      connectionId: connection.id,
-      connectionName: connection.name,
-      targetType: 'user',
-      targetId: input.userId,
-      targetLabel: `${user.email} / ${input.platform} / ${input.window}`,
-      reason: input.reason,
-      before,
-    })
-    return withDoubleSubmitGuard(`uq:${connection.id}:${input.userId}:${input.platform}:${input.window}`, async () => {
+    return withDoubleSubmitGuard(`uq:${input.connectionId}:${input.userId}:${input.platform}:${input.window}`, async () => {
+      const connection = await this.requireConnection(input.connectionId)
+      assertWritesAllowed(connection, 'users.quota.reset')
+      const ctx = await this.ctx(connection)
+      const before = await this.adapter.getUserPlatformQuotas(ctx, input.userId)
+      const user = await this.adapter.getUser(ctx, input.userId)
+      buildConfirmation({
+        action: 'user.quota.reset',
+        connectionId: connection.id,
+        connectionName: connection.name,
+        targetType: 'user',
+        targetId: input.userId,
+        targetLabel: `${user.email} / ${input.platform} / ${input.window}`,
+        reason: input.reason,
+        before,
+      })
       const after = await this.adapter.resetUserQuotaWindow(ctx, {
         userId: input.userId,
         platform: input.platform,
@@ -363,25 +369,25 @@ export class ConsoleKernel {
   }
 
   async resetAccountQuota(input: { connectionId: string; accountId: number; reason: string }) {
-    const connection = await this.requireConnection(input.connectionId)
-    assertWritesAllowed(connection, 'accounts.quota.reset')
-    const ctx = await this.ctx(connection)
-    const listed = await this.adapter.listAccounts(ctx, { pageSize: 100 })
-    const before = listed.items.find((a) => a.id === input.accountId)
-    if (!before) throw new Error('Account not found')
-    const usageBefore = await this.adapter.getAccountQuotaBatch(ctx, [input.accountId])
-    const beforeWithUsage = mergeAccountUsage([before], usageBefore)[0]
-    buildConfirmation({
-      action: 'accounts.quota.reset',
-      connectionId: connection.id,
-      connectionName: connection.name,
-      targetType: 'account',
-      targetId: input.accountId,
-      targetLabel: `${beforeWithUsage.name} (#${beforeWithUsage.id})`,
-      reason: input.reason,
-      before: beforeWithUsage,
-    })
-    return withDoubleSubmitGuard(`aq:${connection.id}:${input.accountId}`, async () => {
+    return withDoubleSubmitGuard(`aq:${input.connectionId}:${input.accountId}`, async () => {
+      const connection = await this.requireConnection(input.connectionId)
+      assertWritesAllowed(connection, 'accounts.quota.reset')
+      const ctx = await this.ctx(connection)
+      const listed = await this.adapter.listAccounts(ctx, { pageSize: 100 })
+      const before = listed.items.find((a) => a.id === input.accountId)
+      if (!before) throw new Error('Account not found')
+      const usageBefore = await this.adapter.getAccountQuotaBatch(ctx, [input.accountId])
+      const beforeWithUsage = mergeAccountUsage([before], usageBefore)[0]
+      buildConfirmation({
+        action: 'accounts.quota.reset',
+        connectionId: connection.id,
+        connectionName: connection.name,
+        targetType: 'account',
+        targetId: input.accountId,
+        targetLabel: `${beforeWithUsage.name} (#${beforeWithUsage.id})`,
+        reason: input.reason,
+        before: beforeWithUsage,
+      })
       const written = await this.adapter.resetAccountQuota(ctx, input.accountId)
       const usageAfter = await this.adapter.getAccountQuotaBatch(ctx, [input.accountId])
       const after = mergeAccountUsage([written], usageAfter)[0]
@@ -423,50 +429,78 @@ export class ConsoleKernel {
     await this.persist.invalidate(key)
   }
 
-  async removeConnection(id: string) {
-    const site = await this.requireConnection(id)
-    await this.connections.remove(id)
-    await this.vault.remove(site.authRef)
+  private async invalidateConnection(site: PlatformConnection) {
     await Promise.all(['accounts', 'users', 'errors', 'overview'].map(kind => this.invalidate(kind, site)))
   }
 
-  async putSecret(connectionId: string, secret: string): Promise<{ status: 'available' }> {
+  async removeConnection(id: string) {
+    return withDoubleSubmitGuard('credentials:' + id, async () => {
+      const site = await this.requireConnection(id)
+      await this.connections.remove(id)
+      await this.vault.remove(site.authRef)
+      await this.invalidateConnection(site)
+    })
+  }
+
+  private async replaceCredentials(site: PlatformConnection, secret: string, persist: boolean, locked: boolean) {
+    await this.recovery
+    const revision = globalThis.crypto.randomUUID()
+    const staged = credentialRef(site.id, revision)
+    let updated: PlatformConnection
+    try {
+      await this.vault.put(staged, secret, persist, locked)
+      updated = await this.connections.activateCredentials(site, revision, persist, locked)
+    } catch (error) {
+      await this.vault.remove(staged).catch(() => {})
+      throw error
+    }
+    await Promise.all([this.vault.remove(site.authRef).catch(() => {}), this.invalidateConnection(site)])
+    return updated
+  }
+
+  async putSecret(connectionId: string, secret: string, hostPermissionOrigin: string): Promise<{ status: 'available' }> {
     return withDoubleSubmitGuard('credentials:' + connectionId, async () => {
       const connection = await this.requireConnection(connectionId)
-      await requestExactOrigin(this.permissions, normalizeBaseUrl(connection.baseUrl).hostPermissionOrigin)
+      const expected = normalizeBaseUrl(connection.baseUrl).hostPermissionOrigin
+      if (hostPermissionOrigin !== expected || !await this.permissions.contains([expected])) {
+        throw Object.assign(new Error('Site access was not granted'), { code: 'PERMISSION_DENIED' })
+      }
       const ui = await this.vault.getUiStatus(connection.authRef)
       const lockSecrets = Boolean(connection.lockSecrets) || ui.encrypted
-      await this.vault.put(connection.authRef, secret, connection.persistSecrets || lockSecrets, lockSecrets)
-      await this.connections.update(connectionId, { revision: globalThis.crypto.randomUUID() }, connection)
-      await Promise.all(['accounts', 'users', 'errors', 'overview'].map(kind => this.invalidate(kind, connection)))
+      if (lockSecrets && !await this.vault.hasDek()) {
+        throw Object.assign(new Error('Credentials are locked'), { code: 'VAULT_LOCKED' })
+      }
+      await this.replaceCredentials(connection, secret, connection.persistSecrets || lockSecrets, lockSecrets)
       return { status: 'available' }
     })
   }
 
   async setConnectionPassword(connectionId: string, password: string): Promise<PlatformConnection> {
-    const connection = await this.requireConnection(connectionId)
-    const secret = await this.vault.revealForRequest(connection.authRef)
-    if (!secret) {
-      throw Object.assign(new Error('Credentials are locked or missing'), { code: 'VAULT_LOCKED' })
-    }
-    await this.ensureVaultPassword(password)
-    await this.vault.put(connection.authRef, secret, true, true)
-    return this.connections.update(connectionId, { persistSecrets: true, lockSecrets: true })
+    return withDoubleSubmitGuard('credentials:' + connectionId, async () => {
+      const connection = await this.requireConnection(connectionId)
+      const secret = await this.vault.revealForRequest(connection.authRef)
+      if (!secret) {
+        throw Object.assign(new Error('Credentials are locked or missing'), { code: 'VAULT_LOCKED' })
+      }
+      await this.ensureVaultPassword(password)
+      return this.replaceCredentials(connection, secret, true, true)
+    })
   }
 
   async clearConnectionPassword(connectionId: string, password?: string): Promise<PlatformConnection> {
-    const connection = await this.requireConnection(connectionId)
-    let secret = await this.vault.revealForRequest(connection.authRef)
-    if (!secret && password) {
-      const ok = await this.vault.unlock(password)
-      if (!ok) throw Object.assign(new Error('Wrong vault password'), { code: 'VAULT_UNLOCK_FAILED' })
-      secret = await this.vault.revealForRequest(connection.authRef)
-    }
-    if (!secret) {
-      throw Object.assign(new Error('Credentials are locked or missing'), { code: 'VAULT_LOCKED' })
-    }
-    await this.vault.put(connection.authRef, secret, true, false)
-    return this.connections.update(connectionId, { persistSecrets: true, lockSecrets: false })
+    return withDoubleSubmitGuard('credentials:' + connectionId, async () => {
+      const connection = await this.requireConnection(connectionId)
+      let secret = await this.vault.revealForRequest(connection.authRef)
+      if (!secret && password) {
+        const ok = await this.vault.unlock(password)
+        if (!ok) throw Object.assign(new Error('Wrong vault password'), { code: 'VAULT_UNLOCK_FAILED' })
+        secret = await this.vault.revealForRequest(connection.authRef)
+      }
+      if (!secret) {
+        throw Object.assign(new Error('Credentials are locked or missing'), { code: 'VAULT_LOCKED' })
+      }
+      return this.replaceCredentials(connection, secret, true, false)
+    })
   }
 
   private async ensureVaultPassword(password?: string): Promise<void> {

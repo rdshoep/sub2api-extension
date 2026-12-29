@@ -12,6 +12,7 @@ export interface PortableSnapshot {
 }
 
 export const MAX_IMPORT_BYTES = 512 * 1024
+export const MAX_SITES = 1000
 const HEADER = 'version,origin,authMode,date,requests,tokens,actualCost'
 
 function exact(value: unknown, keys: string[]): value is Record<string, unknown> {
@@ -46,7 +47,7 @@ function invalid(): never {
 
 export function validateSnapshot(value: unknown): PortableSnapshot {
   if (!exact(value, ['version', 'sites']) || value.version !== 1 || !Array.isArray(value.sites)
-    || value.sites.length > 1000) return invalid()
+    || value.sites.length > MAX_SITES) return invalid()
   const sites = value.sites.map((site): PortableSite => {
     if (!exact(site, ['origin', 'authMode', 'usage']) || !isOrigin(site.origin)
       || (site.authMode !== 'admin-api-key' && site.authMode !== 'jwt')
@@ -72,7 +73,7 @@ export function previewMerge(snapshot: PortableSnapshot, existing: Array<{ origi
     origins.add(origin)
     return true
   })
-  return { added, skipped: snapshot.sites.length - added.length }
+  return { added, skipped: snapshot.sites.length - added.length, overLimit: existing.length + added.length > MAX_SITES }
 }
 
 export function encodeSnapshot(snapshot: PortableSnapshot, format: 'json' | 'csv'): string {
@@ -93,7 +94,7 @@ export function decodeSnapshot(input: string): PortableSnapshot {
     }
   }
   const [header, ...lines] = text.split(/\r?\n/)
-  if (header !== HEADER || lines.length > 1000) return invalid()
+  if (header !== HEADER || lines.length > MAX_SITES) return invalid()
   const sites = lines.map(line => {
     const [version, origin, authMode, date, ...numbers] = line.split(',')
     if (version !== '1' || numbers.length !== 3) return invalid()

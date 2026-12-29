@@ -24,6 +24,8 @@ function sanitize(value: unknown, secret?: string): unknown {
 }
 
 export class AuditLog {
+  private pending = Promise.resolve()
+
   constructor(private readonly storage: KeyValueStorage) {}
 
   async append(entry: Omit<AuditEntry, 'id' | 'at'> & { id?: string; at?: string }, secret?: string): Promise<AuditEntry> {
@@ -39,9 +41,13 @@ export class AuditLog {
       result: entry.result,
       message: entry.message ? redactSecrets(entry.message, secret) : undefined,
     }
-    const existing = await this.list()
-    existing.unshift(full)
-    await this.storage.set(KEY, existing.slice(0, MAX))
+    const write = this.pending.then(async () => {
+      const existing = await this.list()
+      existing.unshift(full)
+      await this.storage.set(KEY, existing.slice(0, MAX))
+    })
+    this.pending = write.catch(() => {})
+    await write
     return full
   }
 

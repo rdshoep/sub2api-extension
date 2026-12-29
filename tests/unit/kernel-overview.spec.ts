@@ -75,7 +75,7 @@ describe('kernel multi-instance overview', () => {
       secret: 'session-alpha',
       readOnly: true,
     })
-    await kernel.addConnection({
+    const beta = await kernel.addConnection({
       name: 'Beta',
       baseUrl: BETA_ORIGIN,
       authMode: 'admin-api-key',
@@ -84,6 +84,6 @@ describe('kernel multi-instance overview', () => {
     })
     const overview = await kernel.getOverview(ALL_INSTANCES_ID)
     expect(overview.aggregated.requests).toBe(100)
-    expect(overview.aggregated.failures.some((f: { connectionName?: string }) => f.connectionName === 'Beta' || Boolean(f))).toBe(true)
+    expect(overview.aggregated.failures).toMatchObject([{ connectionId: beta.id, connectionName: 'Beta' }])
   })
 })
