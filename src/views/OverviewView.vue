@@ -6,6 +6,7 @@ import ErrorFeed from '@/components/ErrorFeed.vue'
 import PartialFailureBanner from '@/components/PartialFailureBanner.vue'
 import LastUpdated from '@/components/LastUpdated.vue'
 import TokenTrendChart from '@/components/TokenTrendChart.vue'
+import { useLatestLoad } from '@/core/messaging/latest'
 import { rpc } from '@/core/messaging/client'
 import type { OverviewResult } from '@/core/messaging/protocol'
 import { useUiStore } from '@/stores/ui'
@@ -23,28 +24,30 @@ const AUTO_S = 30
 const remainSec = ref(AUTO_S)
 let tickTimer: ReturnType<typeof setInterval> | undefined
 
-async function load(opts?: { background?: boolean }) {
-  const background = Boolean(opts?.background && data.value)
-  if (!background) loading.value = true
+const latest = useLatestLoad()
+
+function load(opts?: { background?: boolean }) {
   const payload = { connectionId: ui.connectionId, range: ui.overviewRange }
-  try {
-    if (!data.value) {
-      try {
-        data.value = await rpc('overview.get', { ...payload, cacheOnly: true })
-      } catch {}
-    }
-    data.value = await rpc('overview.get', payload)
+  return latest.run(JSON.stringify(payload), async current => {
+    loading.value = !(opts?.background && data.value)
+    ui.lastError = ''
     try {
-      const cachedErr = await rpc('errors.list', { connectionId: ui.connectionId, cacheOnly: true })
-      errors.value = cachedErr.items.slice(0, 10)
-    } catch {}
-    const err = await rpc('errors.list', { connectionId: ui.connectionId })
-    errors.value = err.items.slice(0, 10)
-  } catch (error) {
-    ui.lastError = error instanceof Error ? error.message : 'Failed'
-  } finally {
-    if (!background) loading.value = false
-  }
+      if (!data.value) {
+        const cached = await rpc('overview.get', { ...payload, cacheOnly: true }).catch(() => null)
+        if (!current()) return
+        data.value = cached
+      }
+      const fresh = await rpc('overview.get', payload)
+      if (!current()) return
+      data.value = fresh
+      const err = await rpc('errors.list', { connectionId: payload.connectionId })
+      if (current()) errors.value = err.items.slice(0, 10)
+    } catch {
+      if (current()) ui.lastError = t('refresh.failed')
+    } finally {
+      if (current()) loading.value = false
+    }
+  })
 }
 
 function stopAutoRefresh() {
@@ -69,8 +72,11 @@ onMounted(() => {
   armAutoRefresh()
 })
 onUnmounted(stopAutoRefresh)
-watch(() => ui.connectionId, () => void load())
-watch(() => ui.overviewRange, () => void load())
+watch([() => ui.connectionId, () => ui.overviewRange], () => {
+  data.value = null
+  errors.value = []
+  void load()
+}, { flush: 'sync' })
 watch(() => ui.overviewAutoRefresh, armAutoRefresh)
 
 defineExpose({ load })
@@ -78,6 +84,7 @@ defineExpose({ load })
 
 <template>
   <div class="space-y-2">
+    <p v-if="ui.lastError" class="text-xs text-red-500" role="alert">{{ ui.lastError }}</p>
     <PartialFailureBanner :failures="data?.aggregated.failures ?? []" />
     <div class="flex items-center justify-between gap-1">
       <div class="flex min-w-0 flex-wrap gap-1" data-testid="overview-range">

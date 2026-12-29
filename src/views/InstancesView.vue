@@ -1,6 +1,8 @@
 <script setup lang="ts">
 import { onMounted, reactive, ref } from 'vue'
+import PortablePanel from '@/components/PortablePanel.vue'
 import ConnectionHealthBadge from '@/components/ConnectionHealthBadge.vue'
+import { useConnectionSync } from '@/core/messaging/connection-sync'
 import { rpc } from '@/core/messaging/client'
 import type { PlatformConnection, VaultUiStatus } from '@/domain/models'
 import { t } from '@/i18n'
@@ -25,14 +27,19 @@ const message = ref('')
 const submitting = ref(false)
 const testingId = ref('')
 
+let generation = 0
 async function load() {
-  connections.value = await rpc('connections.list')
-  const next: Record<string, { status: VaultUiStatus; persistEnabled: boolean; encrypted: boolean }> = {}
-  for (const c of connections.value) {
-    next[c.id] = await rpc('secrets.status', { connectionId: c.id })
-  }
-  vaultStatus.value = next
+  const current = ++generation
+  const sites = await rpc('connections.list')
+  const statuses = await Promise.all(sites.map(async c => [
+    c.id, await rpc('secrets.status', { connectionId: c.id }),
+  ] as const))
+  if (current !== generation) return
+  connections.value = sites
+  vaultStatus.value = Object.fromEntries(statuses)
 }
+
+useConnectionSync(() => { void load() })
 
 function onPersistChange() {
   if (!form.persistSecrets) form.lockSecrets = false
@@ -96,10 +103,14 @@ async function clearPassword(id: string) {
 async function reenterSecret(id: string) {
   const secret = reenter[id]
   if (!secret) return
-  await rpc('secrets.put', { connectionId: id, secret })
-  reenter[id] = ''
-  await load()
-  emit('updated')
+  try {
+    await rpc('secrets.put', { connectionId: id, secret })
+    reenter[id] = ''
+    await load()
+    emit('updated')
+  } catch {
+    message.value = t('refresh.failed')
+  }
 }
 
 async function remove(id: string) {
@@ -119,12 +130,18 @@ async function test(id: string) {
   }
 }
 
+async function imported() {
+  await load()
+  emit('updated')
+}
+
 onMounted(load)
 defineExpose({ load })
 </script>
 
 <template>
   <div class="space-y-3">
+    <PortablePanel :connections="connections" :statuses="vaultStatus" @updated="imported" />
     <div class="card space-y-2" data-testid="add-instance">
       <div class="text-sm font-medium">{{ t('instances.add') }}</div>
       <input v-model="form.name" class="field" data-testid="instance-name" :placeholder="t('instances.name')" />
@@ -166,6 +183,9 @@ defineExpose({ load })
         <ConnectionHealthBadge :status="c.status" />
       </div>
       <div>{{ c.baseUrl }}</div>
+      <div v-if="c.importedUsage" class="text-accent-500">
+        {{ t('portable.imported') }} · {{ t('portable.usage', { ...c.importedUsage, cost: c.importedUsage.actualCost }) }}
+      </div>
       <div>{{ t('instances.version', { version: c.version || '—' }) }} · {{ c.readOnly ? t('instances.readOnlyOn') : t('instances.writesOn') }}</div>
       <div data-testid="vault-status">{{ t('instances.vault', { status: vaultStatus[c.id]?.status || 'missing' }) }}</div>
       <div>{{ t('instances.capabilities') }} {{ Object.entries(c.capabilities).map(([k, v]) => `${k}:${v}`).join(' · ') || '—' }}</div>

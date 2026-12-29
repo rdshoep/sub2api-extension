@@ -3,6 +3,7 @@ import { onMounted, ref, watch } from 'vue'
 import ErrorFeed from '@/components/ErrorFeed.vue'
 import EmptyState from '@/components/EmptyState.vue'
 import PartialFailureBanner from '@/components/PartialFailureBanner.vue'
+import { useLatestLoad } from '@/core/messaging/latest'
 import { rpc } from '@/core/messaging/client'
 import type { NormalizedError } from '@/domain/models'
 import { useUiStore } from '@/stores/ui'
@@ -16,26 +17,30 @@ const loadError = ref('')
 const failures = ref<Array<{ connectionId: string; message: string }>>([])
 const loading = ref(false)
 
-async function load() {
-  loadError.value = ''
-  loading.value = true
-  try {
+const latest = useLatestLoad()
+
+function load() {
+  const connectionId = ui.connectionId
+  return latest.run(connectionId, async current => {
+    loadError.value = ''
+    loading.value = true
     try {
-      const cached = await rpc('errors.list', { connectionId: ui.connectionId, cacheOnly: true })
-      items.value = cached.items
-      unsupported.value = Boolean(cached.unsupported)
-      failures.value = cached.failures ?? []
-    } catch {}
-    const result = await rpc('errors.list', { connectionId: ui.connectionId })
-    items.value = result.items
-    unsupported.value = Boolean(result.unsupported)
-    failures.value = result.failures ?? []
-  } catch (error) {
-    items.value = []
-    loadError.value = error instanceof Error ? error.message : t('errors.loadFailed')
-  } finally {
-    loading.value = false
-  }
+      for (const cacheOnly of [true, false]) {
+        const result = await rpc('errors.list', { connectionId, cacheOnly }).catch(error => {
+          if (!cacheOnly) throw error
+        })
+        if (!current()) return
+        if (!result) continue
+        items.value = result.items
+        unsupported.value = Boolean(result.unsupported)
+        failures.value = result.failures ?? []
+      }
+    } catch {
+      if (current()) loadError.value = t('errors.loadFailed')
+    } finally {
+      if (current()) loading.value = false
+    }
+  })
 }
 
 async function openAdmin(item: NormalizedError) {
@@ -44,7 +49,12 @@ async function openAdmin(item: NormalizedError) {
 }
 
 onMounted(load)
-watch(() => ui.connectionId, load)
+watch(() => ui.connectionId, () => {
+  items.value = []
+  unsupported.value = false
+  failures.value = []
+  void load()
+}, { flush: 'sync' })
 defineExpose({ load })
 </script>
 

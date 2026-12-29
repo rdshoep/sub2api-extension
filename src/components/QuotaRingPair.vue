@@ -1,9 +1,15 @@
 <script setup lang="ts">
 import type { QuotaWindow } from '@/domain/models'
+import { resetTime } from '@/domain/forecast'
 import { quotaWindowLabel } from '@/domain/quota'
 import QuotaRing from './QuotaRing.vue'
 
 defineProps<{ windows: QuotaWindow[] }>()
+
+function resetAt(window: QuotaWindow) {
+  const at = resetTime(window)
+  return at === null ? window.resetAt : new Date(at).toISOString()
+}
 </script>
 
 <template>
@@ -16,8 +22,8 @@ defineProps<{ windows: QuotaWindow[] }>()
       :used-percent="w.usedPercent"
       :state="w.state"
       :over-limit="w.overLimit"
-      :remaining-seconds="w.remainingSeconds"
-      :reset-at="w.resetAt"
+      :remaining-seconds="resetTime(w) === null ? w.remainingSeconds : null"
+      :reset-at="resetAt(w)"
       :size="56"
     />
   </div>

@@ -237,3 +237,63 @@ test('read-only connection still lists accounts', async ({ page }) => {
   await expect(page.getByTestId('account-card').first()).toBeVisible()
   await expect(page.getByTestId('reset-account-quota')).toHaveCount(0)
 })
+
+test('quota alerts, diagnostics and additive offline snapshot recovery in the popup', async ({ page }) => {
+  const errors: string[] = []
+  page.on('pageerror', e => errors.push(e.message))
+  page.on('console', m => { if (m.type() === 'error') errors.push(m.text()) })
+  await page.setViewportSize({ width: 480, height: 600 })
+  await useChinese(page)
+  await page.goto('/')
+  await page.getByTestId('instance-name').fill('Private display name')
+  await page.getByTestId('instance-url').fill(ALPHA_ORIGIN)
+  await page.getByTestId('instance-secret').fill('synthetic-private-key')
+  await page.getByTestId('add-instance-submit').click()
+  await expect(page.getByTestId('connection-card')).toBeVisible()
+  await page.getByTestId('nav-overview').click()
+  await expect(page.getByTestId('metric-requests')).toContainText('100')
+  await page.getByTestId('nav-accounts').click()
+  const cards = page.getByTestId('account-card')
+  await expect(cards).toHaveCount(2)
+  await expect(cards.first()).toHaveAttribute('data-alert', 'false')
+  await page.getByTestId('quota-threshold').first().fill('45')
+  await page.getByTestId('quota-threshold').first().blur()
+  await expect(cards.first()).toHaveAttribute('data-alert', 'true')
+  await page.getByTestId('quota-sort').selectOption('urgent')
+  await expect(cards.first()).toContainText('GPT Batch')
+  await page.getByTestId('refresh-account').first().click()
+  await expect(page.getByTestId('refresh-account').first()).toBeEnabled()
+  await page.getByTestId('nav-instances').click()
+  await page.getByTestId('portable-panel').locator('summary').click()
+  await page.getByTestId('diagnose').click()
+  await expect(page.getByTestId('diagnostics')).toContainText('5000')
+  for (const format of ['json', 'csv']) {
+    const [download] = await Promise.all([page.waitForEvent('download'), page.getByTestId('export-' + format).click()])
+    const text = await (await import('node:fs/promises')).readFile(await download.path(), 'utf8')
+    expect(text).not.toMatch(/synthetic-private-key|Private display name|ops@example/)
+    expect(text).toContain('5000')
+    if (format === 'json') {
+      const snapshot = JSON.parse(text)
+      snapshot.sites.push({ ...snapshot.sites[0], origin: BETA_ORIGIN })
+      await page.getByTestId('snapshot-file').setInputFiles({
+        name: 'test.json', mimeType: 'application/json', buffer: Buffer.from(JSON.stringify(snapshot)),
+      })
+      await expect(page.getByTestId('snapshot-preview')).toContainText(BETA_ORIGIN)
+      await expect(page.getByTestId('connection-card')).toHaveCount(1)
+      await page.getByTestId('confirm-import').click()
+      await expect(page.getByTestId('connection-card')).toHaveCount(2)
+      await expect(page.getByTestId('vault-status').last()).toContainText('missing')
+    }
+  }
+  await page.getByTestId('snapshot-file').setInputFiles({
+    name: 'bad.json', mimeType: 'application/json', buffer: Buffer.from('{"version":9,"secret":"mock-private"}'),
+  })
+  await expect(page.getByTestId('portable-panel').getByRole('alert')).toBeVisible()
+  await expect(page.getByTestId('portable-panel')).not.toContainText('mock-private')
+  await expect(page.getByTestId('confirm-import')).toHaveCount(0)
+  await page.reload()
+  await page.getByTestId('nav-accounts').click()
+  await expect(page.getByTestId('quota-threshold').first()).toHaveValue('45')
+  expect(await page.evaluate(() => document.documentElement.scrollWidth)).toBeLessThanOrEqual(480)
+  expect(errors).toEqual([])
+})
