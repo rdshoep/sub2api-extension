@@ -1,6 +1,19 @@
 import type { CacheEntry, QuotaSource } from '@/domain/models'
 
 export class QueryCache {
+  private readonly inFlight = new Map<string, Promise<unknown>>()
+
+  share<T>(key: string, load: (current: () => boolean) => Promise<T>): Promise<T> {
+    const running = this.inFlight.get(key)
+    if (running) return running as Promise<T>
+    const current = (): boolean => this.inFlight.get(key) === task
+    const task: Promise<T> = Promise.resolve().then(() => load(current)).finally(() => {
+      if (current()) this.inFlight.delete(key)
+    })
+    this.inFlight.set(key, task)
+    return task
+  }
+
   private readonly map = new Map<string, CacheEntry<unknown>>()
 
   get<T>(key: string): CacheEntry<T> | undefined {
@@ -21,6 +34,9 @@ export class QueryCache {
   }
 
   invalidate(prefix?: string): void {
+    for (const key of this.inFlight.keys()) {
+      if (!prefix || key.startsWith(prefix)) this.inFlight.delete(key)
+    }
     if (!prefix) {
       this.map.clear()
       return

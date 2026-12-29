@@ -2,6 +2,7 @@ export interface KeyValueStorage {
   get(key: string): Promise<unknown>
   set(key: string, value: unknown): Promise<void>
   remove(key: string): Promise<void>
+  keys?(): Promise<string[]>
   getAll(): Promise<Record<string, unknown>>
 }
 
@@ -16,6 +17,9 @@ export function memoryStorage(): KeyValueStorage {
     },
     async remove(key) {
       map.delete(key)
+    },
+    async keys() {
+      return [...map.keys()]
     },
     async getAll() {
       return Object.fromEntries(map.entries())
@@ -32,13 +36,22 @@ export function webStorage(area: 'localStorage' | 'sessionStorage', prefix = 'su
   return {
     async get(key) {
       const raw = bucket().getItem(prefix + key)
-      return raw == null ? undefined : JSON.parse(raw)
+      if (raw == null) return undefined
+      try {
+        return JSON.parse(raw)
+      } catch {
+        return null
+      }
     },
     async set(key, value) {
       bucket().setItem(prefix + key, JSON.stringify(value))
     },
     async remove(key) {
       bucket().removeItem(prefix + key)
+    },
+    async keys() {
+      const store = bucket()
+      return Object.keys(store).filter(key => key.startsWith(prefix)).map(key => key.slice(prefix.length))
     },
     async getAll() {
       const store = bucket()
@@ -79,6 +92,10 @@ export function webextStorage(area: 'local' | 'session'): KeyValueStorage {
     },
     async remove(key) {
       await bucket().remove(key)
+    },
+    async keys() {
+      const storage = bucket()
+      return storage.getKeys ? storage.getKeys() : Object.keys(await storage.get(null))
     },
     async getAll() {
       return (await bucket().get(null)) ?? {}

@@ -30,8 +30,8 @@ function usageRecord(five: number, seven: number) {
   return {
     source: 'passive' as const,
     updated_at: new Date().toISOString(),
-    five_hour: { utilization: five, resets_at: '2026-08-26T06:00:00Z', remaining_seconds: 7200 },
-    seven_day: { utilization: seven, resets_at: '2026-09-01T00:00:00Z', remaining_seconds: 400000 },
+    five_hour: { utilization: five, resets_at: new Date(Date.now() + 7200_000).toISOString(), remaining_seconds: 7200 },
+    seven_day: { utilization: seven, resets_at: new Date(Date.now() + 400_000_000).toISOString(), remaining_seconds: 400000 },
   }
 }
 

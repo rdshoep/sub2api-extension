@@ -8,8 +8,9 @@ function fail(id: string, error: unknown): RpcResponse {
     return { id, ok: false, error: { kind: error.structured.kind, message: redactSecrets(error.structured.message), code: error.structured.code } }
   }
   const err = error as { message?: string; code?: string | number }
-  const kind = String(err.code || 'error')
-  return { id, ok: false, error: { kind, message: redactSecrets(err.message || 'Request failed'), code: err.code } }
+  const code = typeof err?.code === 'number' || (typeof err?.code === 'string' && /^[A-Z_]{2,50}$/.test(err.code)) ? err.code : undefined
+  const kind = String(code || 'error')
+  return { id, ok: false, error: { kind, message: redactSecrets(err?.message || 'Request failed'), code } }
 }
 
 export async function handleRpc(kernel: ConsoleKernel, request: RpcRequest): Promise<RpcResponse> {
@@ -25,16 +26,26 @@ export async function handleRpc(kernel: ConsoleKernel, request: RpcRequest): Pro
 
 async function dispatch(kernel: ConsoleKernel, method: RpcMethod, p: Record<string, any>): Promise<unknown> {
   switch (method) {
+    case 'portable.check': {
+      const { unsupported, ignored } = await kernel.connections.inspect()
+      return { unsupported, ignored }
+    }
+    case 'portable.export':
+      return kernel.exportSnapshot()
+    case 'portable.import':
+      return kernel.connections.importSnapshot(p.snapshot)
     case 'connections.list':
       return kernel.connections.list()
     case 'connections.add':
       return kernel.addConnection(p as any)
     case 'connections.update':
-      return kernel.connections.update(p.id, p.patch)
+      return kernel.connections.update(p.id, {
+        ...(typeof p.patch.name === 'string' && { name: p.patch.name }),
+        ...(typeof p.patch.readOnly === 'boolean' && { readOnly: p.patch.readOnly }),
+        ...(typeof p.patch.alertsEnabled === 'boolean' && { alertsEnabled: p.patch.alertsEnabled }),
+      })
     case 'connections.remove': {
-      const conn = await kernel.connections.get(p.id)
-      if (conn) await kernel.vault.remove(conn.authRef)
-      await kernel.connections.remove(p.id)
+      await kernel.removeConnection(p.id)
       return { id: p.id }
     }
     case 'connections.test':
@@ -65,7 +76,6 @@ async function dispatch(kernel: ConsoleKernel, method: RpcMethod, p: Record<stri
     case 'accounts.list':
       return kernel.listAccounts(p.connectionId, p, p.cacheOnly)
     case 'accounts.refreshQuota':
-      await kernel.persist.invalidate('accounts:')
       return { windows: await kernel.refreshAccountQuota(p.connectionId, p.accountId, p.force) }
     case 'users.list':
       return kernel.listUsers(p.connectionId, p.search, p.cacheOnly)
@@ -90,6 +100,6 @@ async function dispatch(kernel: ConsoleKernel, method: RpcMethod, p: Record<stri
     case 'theme.get':
       return { preset: 'sub2api' }
     default:
-      throw Object.assign(new Error(`Unknown method ${(method as string) || ''}`), { code: 'UNKNOWN_METHOD' })
+      throw Object.assign(new Error('Unknown method'), { code: 'UNKNOWN_METHOD' })
   }
 }

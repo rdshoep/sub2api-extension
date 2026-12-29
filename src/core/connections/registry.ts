@@ -1,8 +1,10 @@
 import { normalizeBaseUrl } from '@/core/http/base-url'
-import type { AuthMode, PlatformConnection } from '@/domain/models'
+import { CAPABILITY_IDS, type AuthMode, type PlatformConnection } from '@/domain/models'
 import type { KeyValueStorage } from '@/core/security/storage'
+import { redactSecrets } from '@/core/security/redact'
+import { isUsage, previewMerge, validateSnapshot } from '@/domain/portable'
 
-const KEY = 'connections:v1'
+export const CONNECTIONS_KEY = 'connections:v1'
 
 export interface AddConnectionInput {
   name: string
@@ -14,61 +16,143 @@ export interface AddConnectionInput {
   alertsEnabled?: boolean
 }
 
+function decode(value: unknown): PlatformConnection | undefined {
+  if (!value || typeof value !== 'object') return
+  const row = value as PlatformConnection
+  if (typeof row.id !== 'string' || !/^[a-zA-Z0-9-]{1,96}$/.test(row.id) || row.authRef !== 'conn:' + row.id
+    || typeof row.name !== 'string' || typeof row.baseUrl !== 'string'
+    || (row.authMode !== 'admin-api-key' && row.authMode !== 'jwt')
+    || ('schemaVersion' in row && row.schemaVersion !== 1)) return
+  let urls
+  try {
+    urls = normalizeBaseUrl(row.baseUrl)
+  } catch {
+    return
+  }
+  if (row.origin !== urls.origin || row.apiBase !== urls.apiBase) return
+  const capabilities: PlatformConnection['capabilities'] = {}
+  for (const id of CAPABILITY_IDS) {
+    const state = row.capabilities?.[id]
+    if (state === 'supported' || state === 'unsupported' || state === 'degraded') capabilities[id] = state
+  }
+  return {
+    id: row.id, name: redactSecrets(row.name), baseUrl: urls.siteBase, origin: urls.origin, apiBase: urls.apiBase,
+    authRef: row.authRef, authMode: row.authMode, readOnly: row.readOnly !== false,
+    persistSecrets: row.persistSecrets === true, lockSecrets: row.lockSecrets === true, alertsEnabled: row.alertsEnabled === true,
+    status: ['online', 'offline', 'unauthorized', 'degraded'].includes(row.status) ? row.status : 'offline',
+    capabilities,
+    createdAt: typeof row.createdAt === 'string' ? row.createdAt : '',
+    lastCheckedAt: typeof row.lastCheckedAt === 'string' ? row.lastCheckedAt : undefined,
+    version: typeof row.version === 'string' ? redactSecrets(row.version) : undefined,
+    revision: typeof row.revision === 'string' && /^[a-f0-9-]{36}$/.test(row.revision) ? row.revision : undefined,
+    importedUsage: isUsage(row.importedUsage) ? row.importedUsage : undefined,
+  }
+}
+
+function validRows(rows: unknown[]): PlatformConnection[] {
+  const seen = new Set<string>()
+  return rows.map(decode).filter((row): row is PlatformConnection => {
+    if (!row || seen.has(row.id)) return false
+    seen.add(row.id)
+    return true
+  })
+}
+
+function createConnection(input: AddConnectionInput): PlatformConnection {
+  const urls = normalizeBaseUrl(input.baseUrl)
+  const id = globalThis.crypto.randomUUID()
+  if (input.authMode !== 'admin-api-key' && input.authMode !== 'jwt') throw new Error('Invalid auth mode')
+  return {
+    id, authRef: 'conn:' + id, name: redactSecrets(input.name.trim()) || urls.origin,
+    baseUrl: urls.siteBase, origin: urls.origin, apiBase: urls.apiBase,
+    authMode: input.authMode, readOnly: input.readOnly !== false,
+    persistSecrets: input.lockSecrets ? true : input.persistSecrets !== false,
+    lockSecrets: Boolean(input.lockSecrets), alertsEnabled: Boolean(input.alertsEnabled),
+    status: 'offline', capabilities: {}, createdAt: new Date().toISOString(),
+  }
+}
+
 export class ConnectionRegistry {
+  private pending: Promise<void> = Promise.resolve()
+
   constructor(private readonly storage: KeyValueStorage) {}
 
+  private mutate<T>(apply: (rows: unknown[]) => T): Promise<T> {
+    const task = this.pending.then(async () => {
+      const current = await this.storage.get(CONNECTIONS_KEY)
+      if (current !== undefined && !Array.isArray(current)) {
+        throw Object.assign(new Error('Unsupported connection storage format'), { code: 'STORAGE_SCHEMA' })
+      }
+      const rows = [...(current ?? [])]
+      const result = apply(rows)
+      await this.storage.set(CONNECTIONS_KEY, rows)
+      return result
+    })
+    this.pending = task.then(() => {}, () => {})
+    return task
+  }
+
+  async inspect() {
+    await this.pending
+    const rows = await this.storage.get(CONNECTIONS_KEY)
+    const unsupported = rows !== undefined && !Array.isArray(rows)
+    const sites = Array.isArray(rows) ? validRows(rows) : []
+    return { sites, unsupported, ignored: Array.isArray(rows) ? rows.length - sites.length : 0 }
+  }
+
   async list(): Promise<PlatformConnection[]> {
-    return ((await this.storage.get(KEY)) as PlatformConnection[] | undefined) ?? []
+    return (await this.inspect()).sites
   }
 
   async get(id: string): Promise<PlatformConnection | undefined> {
-    return (await this.list()).find((c) => c.id === id)
+    return (await this.list()).find(c => c.id === id)
   }
 
-  async add(input: AddConnectionInput): Promise<PlatformConnection> {
-    const urls = normalizeBaseUrl(input.baseUrl)
-    const now = new Date().toISOString()
-    const connection: PlatformConnection = {
-      id: globalThis.crypto.randomUUID(),
-      name: input.name.trim() || urls.origin,
-      baseUrl: urls.siteBase,
-      origin: urls.origin,
-      apiBase: urls.apiBase,
-      authRef: '',
-      authMode: input.authMode,
-      readOnly: input.readOnly !== false,
-      persistSecrets: input.lockSecrets ? true : input.persistSecrets !== false,
-      lockSecrets: Boolean(input.lockSecrets),
-      alertsEnabled: Boolean(input.alertsEnabled),
-      status: 'offline',
-      capabilities: {},
-      createdAt: now,
-    }
-    connection.authRef = `conn:${connection.id}`
-    const all = await this.list()
-    all.push(connection)
-    await this.storage.set(KEY, all)
-    return connection
+  add(input: AddConnectionInput): Promise<PlatformConnection> {
+    return this.mutate(rows => {
+      const connection = createConnection(input)
+      rows.push(connection)
+      return connection
+    })
   }
 
-  async update(id: string, patch: Partial<PlatformConnection>): Promise<PlatformConnection> {
-    const all = await this.list()
-    const idx = all.findIndex((c) => c.id === id)
-    if (idx < 0) throw new Error('Connection not found')
-    const next = { ...all[idx], ...patch, id: all[idx].id, authRef: all[idx].authRef }
-    if (patch.baseUrl) {
-      const urls = normalizeBaseUrl(patch.baseUrl)
-      next.baseUrl = urls.siteBase
-      next.origin = urls.origin
-      next.apiBase = urls.apiBase
-    }
-    all[idx] = next
-    await this.storage.set(KEY, all)
-    return next
+  importSnapshot(input: unknown) {
+    const snapshot = validateSnapshot(input)
+    return this.mutate(rows => {
+      const { added, skipped } = previewMerge(snapshot, validRows(rows))
+      for (const site of added) {
+        const connection = createConnection({
+          name: site.origin, baseUrl: site.origin, authMode: site.authMode, persistSecrets: false,
+        })
+        if (site.usage) connection.importedUsage = site.usage
+        rows.push(connection)
+      }
+      return { added: added.length, skipped }
+    })
   }
 
-  async remove(id: string): Promise<void> {
-    const all = (await this.list()).filter((c) => c.id !== id)
-    await this.storage.set(KEY, all)
+  update(id: string, patch: Partial<PlatformConnection>, expected?: PlatformConnection): Promise<PlatformConnection> {
+    return this.mutate(rows => {
+      const index = rows.findIndex(row => decode(row)?.id === id)
+      const current = decode(rows[index])
+      if (!current) throw new Error('Connection not found')
+      if (expected && expected.revision !== current.revision) throw new Error('Connection changed')
+      const next = { ...current, ...patch, id, authRef: current.authRef }
+      if (next.baseUrl !== current.baseUrl || next.authMode !== current.authMode) {
+        throw new Error('Add a new connection to change the API target')
+      }
+      const checked = decode(next)
+      if (!checked) throw new Error('Invalid connection')
+      rows[index] = { ...Object(rows[index]), ...checked }
+      return checked
+    })
+  }
+
+  remove(id: string): Promise<void> {
+    return this.mutate(rows => {
+      for (let i = rows.length - 1; i >= 0; i--) {
+        if (decode(rows[i])?.id === id) rows.splice(i, 1)
+      }
+    })
   }
 }

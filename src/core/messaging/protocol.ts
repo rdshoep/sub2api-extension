@@ -1,3 +1,4 @@
+import type { PortableSnapshot } from '@/domain/portable'
 import type {
   AggregatedOverview,
   AuditEntry,
@@ -15,6 +16,9 @@ import type { DeepLinks } from '@/core/adapters/types'
 export const ALL_SCOPE = '__all__'
 
 export type RpcMethod =
+  | 'portable.check'
+  | 'portable.export'
+  | 'portable.import'
   | 'connections.list'
   | 'connections.add'
   | 'connections.update'
@@ -86,6 +90,7 @@ export interface AccountsResult {
 }
 
 export interface UsersResult {
+  failures: Array<{ connectionId: string; message: string }>
   items: NormalizedUser[]
   total: number
 }
@@ -104,6 +109,9 @@ export interface SecretStatusResult {
 }
 
 export type RpcResults = {
+  'portable.check': { unsupported: boolean; ignored: number }
+  'portable.export': PortableSnapshot
+  'portable.import': { added: number; skipped: number }
   'connections.list': PlatformConnection[]
   'connections.add': PlatformConnection
   'connections.update': PlatformConnection
