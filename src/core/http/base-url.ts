@@ -23,6 +23,9 @@ export function normalizeBaseUrl(raw: string): NormalizedBaseUrl {
     throw new Error('Base URL must use http or https')
   }
 
+  if (parsed.username || parsed.password || parsed.search || parsed.hash) {
+    throw new Error('Use a site URL without credentials, query or fragment')
+  }
   const origin = parsed.origin
   let path = parsed.pathname.replace(/\/+$/, '') || ''
   if (path === API_SUFFIX || path.endsWith(API_SUFFIX)) {

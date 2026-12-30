@@ -7,12 +7,12 @@ export function createWebextPermissions(): PermissionsApi {
   return {
     async request(origins) {
       const api = (globalThis as { browser?: any; chrome?: any }).browser ?? (globalThis as { chrome?: any }).chrome
-      if (!api?.permissions?.request) return true
+      if (!api?.permissions?.request) return false
       return api.permissions.request({ origins })
     },
     async contains(origins) {
       const api = (globalThis as { browser?: any; chrome?: any }).browser ?? (globalThis as { chrome?: any }).chrome
-      if (!api?.permissions?.contains) return true
+      if (!api?.permissions?.contains) return false
       return api.permissions.contains({ origins })
     },
   }

@@ -1,24 +1,29 @@
 import { expect, test } from '@playwright/test'
-import { existsSync, mkdirSync, writeFileSync } from 'node:fs'
-import { resolve } from 'node:path'
+import { readFileSync, statSync } from 'node:fs'
+import { join } from 'node:path'
 
-const scratch = process.env.GROK_SCRATCH || '/var/folders/gq/mr6bqcls543cnqlzkswzx5_00000gn/T/grok-goal-8fe08accf8e4/implementer'
-const output = resolve(process.cwd(), '.output/chrome-mv3')
+const output = join(process.cwd(), '.output/chrome-mv3')
 
-test('unpacked MV3 popup exists and launcher is documented', async () => {
-  const manifestPath = resolve(output, 'manifest.json')
-  if (!existsSync(manifestPath)) {
-    mkdirSync(scratch, { recursive: true })
-    writeFileSync(
-      resolve(scratch, 'e2e-unavailable.log'),
-      'Chrome unpacked output missing at test time; run pnpm build first. Popup entrypoint is entrypoints/popup/index.html.\n',
-    )
-    test.info().annotations.push({ type: 'note', description: 'build output missing' })
-    return
-  }
-  const manifest = JSON.parse(await (await import('node:fs/promises')).readFile(manifestPath, 'utf8'))
+test('unpacked MV3 manifest references packaged pages, worker, icons and locales', () => {
+  const manifest = JSON.parse(readFileSync(join(output, 'manifest.json'), 'utf8'))
   expect(manifest.manifest_version).toBe(3)
-  expect(manifest.action?.default_popup || manifest.side_panel).toBeTruthy()
+  expect(manifest.permissions).toEqual(['storage'])
+  expect(manifest.optional_host_permissions).toEqual(['http://*/*', 'https://*/*'])
+  expect(manifest.host_permissions).toBeUndefined()
   expect(manifest.content_scripts).toBeUndefined()
-  expect(JSON.stringify(manifest.host_permissions || [])).not.toContain('<all_urls>')
+  expect(manifest.action.default_popup).toBe('popup.html')
+  expect(manifest.options_ui.page).toBe('options.html')
+  expect(manifest.background.service_worker).toBe('background.js')
+  for (const path of [manifest.action.default_popup, manifest.options_ui.page, manifest.background.service_worker,
+    ...Object.values(manifest.icons), ...Object.values(manifest.action.default_icon)]) {
+    expect(statSync(join(output, path)).isFile()).toBe(true)
+  }
+  for (const lang of [manifest.default_locale, 'zh_CN']) {
+    const messages = JSON.parse(readFileSync(join(output, '_locales', lang, 'messages.json'), 'utf8'))
+    for (const field of ['name', 'description']) {
+      const match = /^__MSG_(\w+)__$/.exec(manifest[field])
+      expect(match).toBeTruthy()
+      expect(messages[match![1]].message).toBeTruthy()
+    }
+  }
 })

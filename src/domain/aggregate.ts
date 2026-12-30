@@ -1,3 +1,4 @@
+import { redactSecrets } from '@/core/security/redact'
 import type {
   AggregatedOverview,
   ModelStatRow,
@@ -145,17 +146,20 @@ export function aggregateQuotaWindows(accounts: NormalizedAccount[]): QuotaAggre
 
 export async function allSettledMap<T>(
   items: Array<{ id: string; name?: string }>,
-  worker: (id: string) => Promise<T>,
+  worker: (id: string, signal: AbortSignal) => Promise<T>,
   timeoutMs = 15_000,
 ): Promise<InstanceResult<T>[]> {
   const wrapped = items.map(async (item) => {
-    const timer = AbortSignal.timeout ? AbortSignal.timeout(timeoutMs) : undefined
+    const controller = new AbortController()
+    let timer: ReturnType<typeof setTimeout>
     const timeout = new Promise<never>((_, reject) => {
-      const id = setTimeout(() => reject(Object.assign(new Error('Instance timeout'), { code: 'TIMEOUT' })), timeoutMs)
-      timer?.addEventListener('abort', () => clearTimeout(id))
+      timer = setTimeout(() => {
+        reject(Object.assign(new Error('Instance timeout'), { code: 'TIMEOUT' }))
+        controller.abort()
+      }, timeoutMs)
     })
     try {
-      const data = await Promise.race([worker(item.id), timeout])
+      const data = await Promise.race([worker(item.id, controller.signal), timeout])
       return { connectionId: item.id, connectionName: item.name, ok: true as const, data }
     } catch (error) {
       const err = error as { message?: string; code?: string | number }
@@ -163,8 +167,10 @@ export async function allSettledMap<T>(
         connectionId: item.id,
         connectionName: item.name,
         ok: false as const,
-        error: { message: err.message || 'Request failed', code: err.code },
+        error: { message: redactSecrets(err?.message || 'Request failed'), code: err?.code },
       }
+    } finally {
+      clearTimeout(timer!)
     }
   })
   return Promise.all(wrapped)

@@ -9,6 +9,7 @@ export default defineConfig({
   reporter: [['list']],
   use: {
     ...devices['Desktop Chrome'],
+    channel: process.env.PLAYWRIGHT_CHANNEL,
     baseURL: 'http://127.0.0.1:4177',
     trace: 'off',
   },

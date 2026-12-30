@@ -33,9 +33,5 @@ export function unwrapEnvelope<T>(body: unknown, httpStatus = 200): T {
   if (body.code === 0) {
     return body.data as T
   }
-  throw new EnvelopeError(body.message || 'Unknown error', body.code, {
-    reason: body.reason,
-    metadata: body.metadata,
-    status: httpStatus,
-  })
+  throw new EnvelopeError('API request failed', typeof body.code === 'number' ? body.code : 'API_ERROR', { status: httpStatus })
 }

@@ -115,15 +115,14 @@ export function normalizeAccount(connectionId: string, raw: RawAccount, usage?: 
     uid: compositeUid(connectionId, raw.id),
     connectionId,
     id: raw.id,
-    name: raw.name,
+    name: redactSecrets(raw.name),
     upstreamPlatform: raw.platform,
     status: raw.status,
     schedulable: raw.schedulable,
-    group: raw.groups?.[0]?.name,
+    group: raw.groups?.[0]?.name && redactSecrets(raw.groups[0].name),
     quotaWindows: windows,
     updatedAt: usage?.updated_at ?? raw.updated_at ?? null,
     usageSource: usage?.source,
-    raw,
   }
 }
 
@@ -151,7 +150,6 @@ export function normalizeUser(connectionId: string, raw: RawUser, todayActualCos
     status: raw.status,
     todayActualCost,
     lastActiveAt: raw.last_active_at ?? raw.last_used_at ?? null,
-    raw,
   }
 }
 
@@ -264,8 +262,10 @@ export function normalizeError(
   kind: 'request' | 'upstream',
   raw: RawErrorLog,
   includeDetail = false,
+  knownSecret?: string,
 ): NormalizedError {
-  const message = raw.message || ''
+  const message = redactSecrets(raw.message || '', knownSecret)
+  const safe = (value?: string) => value && redactSecrets(value, knownSecret)
   return {
     uid: compositeUid(connectionId, `${kind}:${raw.id}`),
     connectionId,
@@ -273,12 +273,12 @@ export function normalizeError(
     kind,
     createdAt: raw.created_at,
     statusCode: raw.status_code,
-    platform: raw.platform,
-    model: raw.model,
-    accountName: raw.account_name,
-    userEmail: raw.user_email,
-    message: redactSecrets(message),
-    summary: redactSecrets(message).slice(0, 180),
-    detail: includeDetail ? redactSecrets(raw.error_body || '') : undefined,
+    platform: safe(raw.platform),
+    model: safe(raw.model),
+    accountName: safe(raw.account_name),
+    userEmail: safe(raw.user_email),
+    message,
+    summary: message.slice(0, 180),
+    detail: includeDetail ? redactSecrets(raw.error_body || '', knownSecret).slice(0, 2048) : undefined,
   }
 }

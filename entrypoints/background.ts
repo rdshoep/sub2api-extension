@@ -11,6 +11,10 @@ export default defineBackground(() => {
     permissions: createWebextPermissions(),
   })
 
+  browser.runtime.onInstalled.addListener(({ reason }) => {
+    if (reason === 'update') void kernel.persist.removeLegacy()
+  })
+
   browser.runtime.onMessage.addListener((message: RpcRequest, _sender, sendResponse) => {
     handleRpc(kernel, message).then(sendResponse)
     return true

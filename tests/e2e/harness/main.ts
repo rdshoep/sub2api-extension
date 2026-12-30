@@ -11,6 +11,9 @@ import { createMockFetch } from '../../mocks/mock-fetch'
 
 const params = new URLSearchParams(location.search)
 const betaDown = params.get('betaDown') === '1'
+Object.defineProperty(globalThis, 'browser', {
+  value: { permissions: { request: async () => true } },
+})
 
 const kernel = new ConsoleKernel({
   local: webStorage('localStorage'),

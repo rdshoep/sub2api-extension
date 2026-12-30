@@ -15,12 +15,20 @@ function readBool(key: string, fallback: boolean): boolean {
   return fallback
 }
 
+function readTheme(): 'light' | 'dark' {
+  try {
+    return localStorage.getItem('theme') === 'dark' ? 'dark' : 'light'
+  } catch {
+    return 'light'
+  }
+}
+
 export const useUiStore = defineStore('ui', {
   state: () => ({
     view: 'overview' as ConsoleView,
     connectionId: readLastConnection() || ALL_INSTANCES_ID,
     overviewRange: 'today' as OverviewRange,
-    theme: (typeof localStorage !== 'undefined' ? (localStorage.getItem('theme') as 'light' | 'dark' | null) : null) || 'light',
+    theme: readTheme(),
     overviewAutoRefresh: readBool('sub2api:overview-auto-refresh', false),
     lastError: '',
   }),

@@ -15,7 +15,16 @@ export type QuotaState =
 export type QuotaSource = 'passive' | 'active' | 'local' | 'upstream'
 export type VaultUiStatus = 'available' | 'locked' | 'missing'
 
+export interface UsageSummary {
+  date: string
+  requests: number
+  tokens: number
+  actualCost: number
+}
+
 export interface PlatformConnection {
+  revision?: string
+  importedUsage?: UsageSummary
   id: string
   name: string
   baseUrl: string
@@ -35,6 +44,7 @@ export interface PlatformConnection {
 }
 
 export interface QuotaWindow {
+  previous?: { at: number; remaining: number }
   id: string
   label: string
   usedPercent?: number
@@ -62,7 +72,6 @@ export interface NormalizedAccount {
   quotaWindows: QuotaWindow[]
   updatedAt?: string | null
   usageSource?: QuotaSource
-  raw?: unknown
 }
 
 export interface NormalizedUser {
@@ -76,7 +85,6 @@ export interface NormalizedUser {
   todayActualCost?: number
   lastActiveAt?: string | null
   platformQuotas?: QuotaWindow[]
-  raw?: unknown
 }
 
 export interface ModelStatRow {

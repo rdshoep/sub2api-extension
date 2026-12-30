@@ -1,3 +1,4 @@
+import type { PortableSnapshot } from '@/domain/portable'
 import type {
   AggregatedOverview,
   AuditEntry,
@@ -15,12 +16,17 @@ import type { DeepLinks } from '@/core/adapters/types'
 export const ALL_SCOPE = '__all__'
 
 export type RpcMethod =
+  | 'portable.check'
+  | 'portable.export'
+  | 'portable.import'
   | 'connections.list'
   | 'connections.add'
   | 'connections.update'
   | 'connections.remove'
   | 'connections.test'
   | 'secrets.status'
+  | 'secrets.cleanupPending'
+  | 'secrets.retryCleanup'
   | 'secrets.lock'
   | 'secrets.unlock'
   | 'secrets.setupPassword'
@@ -86,6 +92,7 @@ export interface AccountsResult {
 }
 
 export interface UsersResult {
+  failures: Array<{ connectionId: string; message: string }>
   items: NormalizedUser[]
   total: number
 }
@@ -101,15 +108,21 @@ export interface SecretStatusResult {
   status: VaultUiStatus
   persistEnabled: boolean
   encrypted: boolean
+  cleanupPending?: boolean
 }
 
 export type RpcResults = {
+  'portable.check': { unsupported: boolean; ignored: number }
+  'portable.export': PortableSnapshot
+  'portable.import': { added: number; skipped: number }
   'connections.list': PlatformConnection[]
   'connections.add': PlatformConnection
   'connections.update': PlatformConnection
   'connections.remove': { id: string }
   'connections.test': PlatformConnection
   'secrets.status': SecretStatusResult
+  'secrets.cleanupPending': boolean
+  'secrets.retryCleanup': { ok: true }
   'secrets.lock': { ok: true }
   'secrets.unlock': { ok: boolean }
   'secrets.setupPassword': { ok: true }

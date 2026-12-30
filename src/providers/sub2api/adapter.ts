@@ -89,6 +89,7 @@ export class Sub2ApiAdapter implements PlatformAdapter {
         SUB2API_ENDPOINTS.accountUsageBatch,
         {
           method: 'POST',
+          retryReadOnlyPost: true,
           body: { account_ids: chunk, force: opts?.force === true },
         },
       )
@@ -163,7 +164,7 @@ export class Sub2ApiAdapter implements PlatformAdapter {
       const res = await this.req<{ stats?: Record<string, { today_actual_cost?: number }> }>(
         ctx,
         SUB2API_ENDPOINTS.dashboardUsersUsage,
-        { method: 'POST', body: { user_ids: userIds } },
+        { method: 'POST', retryReadOnlyPost: true, body: { user_ids: userIds } },
       )
       for (const [id, row] of Object.entries(res.data.stats ?? {})) {
         out[Number(id)] = row.today_actual_cost ?? 0
@@ -269,7 +270,7 @@ export class Sub2ApiAdapter implements PlatformAdapter {
             status_codes: query.statusCode,
           },
         })
-        items.push(...(res.data.items ?? []).map((raw) => normalizeError(ctx.connection.id, k, raw)))
+        items.push(...(res.data.items ?? []).map((raw) => normalizeError(ctx.connection.id, k, raw, false, ctx.auth.secret)))
         total += res.data.total ?? 0
       } catch (error) {
         if (error instanceof HttpClientError && (error.structured.kind === 'feature_disabled' || error.structured.kind === 'unsupported')) {
@@ -285,7 +286,7 @@ export class Sub2ApiAdapter implements PlatformAdapter {
   async getErrorDetail(ctx: AdapterContext, id: number, kind: 'request' | 'upstream'): Promise<NormalizedError> {
     const path = kind === 'request' ? SUB2API_ENDPOINTS.opsRequestErrorDetail(id) : SUB2API_ENDPOINTS.opsUpstreamErrorDetail(id)
     const res = await this.req<RawErrorLog>(ctx, path)
-    return normalizeError(ctx.connection.id, kind, res.data, true)
+    return normalizeError(ctx.connection.id, kind, res.data, true, ctx.auth.secret)
   }
 
   getDeepLinks(connection: PlatformConnection): DeepLinks {

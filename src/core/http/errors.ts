@@ -1,3 +1,5 @@
+import { redactSecrets } from '../security/redact'
+
 export type ErrorKind =
   | 'http'
   | 'network'
@@ -29,24 +31,25 @@ export function mapHttpError(input: {
   url?: string
 }): StructuredError {
   const status = input.status ?? 0
-  const message = String(input.message || 'Request failed')
-  const code = input.code
-  const bodyText = typeof input.body === 'string' ? input.body : input.body != null ? JSON.stringify(input.body) : ''
+  const url = input.url && redactSecrets(input.url.split(/[?#]/, 1)[0])
+  const message = redactSecrets(input.message || 'Request failed')
+  const code = typeof input.code === 'string' ? redactSecrets(input.code) : input.code
+  const bodyText = redactSecrets(input.body ?? '')
 
   if (status === 0) {
-    return { kind: 'network', message: message || 'Network error. Please check your connection.', url: input.url }
+    return { kind: 'network', message: message || 'Network error. Please check your connection.', url }
   }
   if (status === 401) {
-    return { kind: 'unauthorized', status, code, message, url: input.url }
+    return { kind: 'unauthorized', status, code, message, url }
   }
   if (status === 403) {
-    return { kind: 'forbidden', status, code, message, url: input.url }
+    return { kind: 'forbidden', status, code, message, url }
   }
   if (status === 429) {
-    return { kind: 'rate_limited', status, code, message, url: input.url }
+    return { kind: 'rate_limited', status, code, message, url }
   }
   if (status === 423) {
-    return { kind: 'locked', status, code, message, url: input.url }
+    return { kind: 'locked', status, code, message, url }
   }
   if (
     status === 404 &&
@@ -61,11 +64,11 @@ export function mapHttpError(input: {
       status,
       code: code ?? 'OPS_DISABLED',
       message: 'Ops monitoring is disabled',
-      url: input.url,
+      url,
     }
   }
   if (status === 404) {
-    return { kind: 'unsupported', status, code, message, url: input.url }
+    return { kind: 'unsupported', status, code, message, url }
   }
   return {
     kind: 'http',
@@ -73,7 +76,7 @@ export function mapHttpError(input: {
     code,
     message,
     redactedBody: bodyText.slice(0, MAX_ERROR_BODY),
-    url: input.url,
+    url,
   }
 }
 

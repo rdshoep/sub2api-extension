@@ -3,6 +3,9 @@ import { computed, onMounted, ref, watch } from 'vue'
 import UserBalanceCard from '@/components/UserBalanceCard.vue'
 import ConfirmActionDialog from '@/components/ConfirmActionDialog.vue'
 import EmptyState from '@/components/EmptyState.vue'
+import PartialFailureBanner from '@/components/PartialFailureBanner.vue'
+import { useLatestLoad } from '@/core/messaging/latest'
+import type { PartialFailure } from '@/domain/models'
 import { rpc } from '@/core/messaging/client'
 import { ALL_INSTANCES_ID, type NormalizedUser, type PlatformConnection, type QuotaWindow } from '@/domain/models'
 import { isWriteCapabilityAllowed } from '@/core/capabilities/state'
@@ -25,7 +28,10 @@ const platform = ref('anthropic')
 const windowName = ref<'daily' | 'weekly' | 'monthly'>('daily')
 const loadError = ref('')
 const loading = ref(false)
-const opening = ref(false)
+const submitting = ref(false)
+const failures = ref<PartialFailure[]>([])
+const latest = useLatestLoad()
+const detail = useLatestLoad()
 
 const connection = computed(() => connections.value.find((c) => c.id === ui.connectionId))
 const readOnly = computed(() => ui.connectionId === ALL_INSTANCES_ID || connection.value?.readOnly !== false)
@@ -47,69 +53,117 @@ function balanceClass(n: number): string {
   return 'text-primary-600'
 }
 
-async function load() {
-  loadError.value = ''
-  loading.value = true
-  connections.value = await rpc('connections.list')
-  try {
+function load() {
+  const payload = { connectionId: ui.connectionId, search: search.value }
+  return latest.run(JSON.stringify(payload), async current => {
+    loadError.value = ''
+    loading.value = true
     try {
-      users.value = sortUsersBySpendThenBalance(
-        (await rpc('users.list', { connectionId: ui.connectionId, search: search.value, cacheOnly: true })).items,
-      )
-    } catch {}
-    users.value = sortUsersBySpendThenBalance(
-      (await rpc('users.list', { connectionId: ui.connectionId, search: search.value })).items,
-    )
-  } catch (error) {
-    users.value = []
-    loadError.value = error instanceof Error ? error.message : t('users.loadFailed')
-  } finally {
-    loading.value = false
-  }
+      const sites = await rpc('connections.list')
+      if (!current()) return
+      connections.value = sites
+      for (const cacheOnly of [true, false]) {
+        const result = await rpc('users.list', { ...payload, cacheOnly }).catch(error => {
+          if (!cacheOnly) throw error
+        })
+        if (!current()) return
+        if (!result) continue
+        users.value = sortUsersBySpendThenBalance(result.items)
+        failures.value = result.failures
+      }
+    } catch {
+      if (current()) loadError.value = t('users.loadFailed')
+    } finally {
+      if (current()) loading.value = false
+    }
+  })
 }
 
-async function openUser(user: NormalizedUser) {
-  if (opening.value) return
-  opening.value = true
-  try {
-    selected.value = await rpc('users.get', { connectionId: user.connectionId, userId: user.id })
-    quotas.value = await rpc('users.platformQuotas', { connectionId: user.connectionId, userId: user.id })
-  } finally {
-    opening.value = false
-  }
+function clearSelection() {
+  detail.cancel()
+  dialog.value = null
+  selected.value = null
+  quotas.value = []
+}
+
+function openUser(user: NormalizedUser) {
+  return detail.run(user.uid, async current => {
+    if (selected.value?.uid !== user.uid) {
+      dialog.value = null
+      selected.value = null
+      quotas.value = []
+    }
+    const payload = { connectionId: user.connectionId, userId: user.id }
+    try {
+      const [record, windows] = await Promise.all([rpc('users.get', payload), rpc('users.platformQuotas', payload)])
+      if (!current()) return
+      selected.value = record
+      quotas.value = windows
+    } catch {
+      if (current()) loadError.value = t('users.loadFailed')
+    }
+  })
 }
 
 async function confirm(reason: string) {
-  if (!selected.value) return
-  if (dialog.value === 'balance') {
-    await rpc('users.adjustBalance', {
-      connectionId: selected.value.connectionId,
-      userId: selected.value.id,
-      operation: operation.value,
-      amount: amount.value,
-      reason,
-    })
-  } else if (dialog.value === 'quota') {
-    await rpc('users.resetQuota', {
-      connectionId: selected.value.connectionId,
-      userId: selected.value.id,
-      platform: platform.value,
-      window: windowName.value,
-      reason,
-    })
+  const target = selected.value
+  if (submitting.value || !dialog.value || !target || target.connectionId !== ui.connectionId || writesBlocked.value) return
+  submitting.value = true
+  loadError.value = ''
+  try {
+    if (dialog.value === 'balance') {
+      await rpc('users.adjustBalance', {
+        connectionId: target.connectionId,
+        userId: target.id,
+        operation: operation.value,
+        amount: amount.value,
+        reason,
+      })
+    } else if (dialog.value === 'quota') {
+      await rpc('users.resetQuota', {
+        connectionId: target.connectionId,
+        userId: target.id,
+        platform: platform.value,
+        window: windowName.value,
+        reason,
+      })
+    }
+    if (selected.value !== target) return
+    dialog.value = null
+    await openUser(target)
+    await load()
+  } catch {
+    if (selected.value === target) {
+      dialog.value = null
+      loadError.value = t('users.writeFailed')
+    }
+  } finally {
+    submitting.value = false
   }
-  dialog.value = null
-  await openUser(selected.value)
-  await load()
 }
 
 onMounted(load)
-watch(() => ui.connectionId, load)
+watch(() => ui.connectionId, () => {
+  clearSelection()
+  users.value = []
+  failures.value = []
+  connections.value = []
+  void load()
+}, { flush: 'sync' })
+watch(search, () => {
+  latest.cancel()
+  users.value = []
+  failures.value = []
+  loadError.value = ''
+  loading.value = false
+  clearSelection()
+})
 defineExpose({ load })
 </script>
 
 <template>
   <div class="space-y-3">
+    <PartialFailureBanner :failures="failures" />
     <input v-model="search" class="field" data-testid="user-search" :placeholder="t('users.search')" @change="load" />
     <p v-if="loadError" class="text-xs text-red-500">{{ loadError }}</p>
     <div v-if="loading && !users.length" class="space-y-2" data-testid="users-skeleton">
@@ -184,6 +238,7 @@ defineExpose({ load })
       :before="dialog === 'balance' ? { balance: selected?.balance } : quotas"
       :after-expected="dialog === 'balance' ? { operation, amount } : { platform, window: windowName }"
       :read-only="readOnly || writesBlocked"
+      :confirm-disabled="submitting"
       @cancel="dialog = null"
       @confirm="confirm"
     />
